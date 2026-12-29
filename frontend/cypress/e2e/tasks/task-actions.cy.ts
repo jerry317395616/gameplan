@@ -1,3 +1,4 @@
+import { userId } from '../../support/personas'
 import { resetData } from '../../support/seed'
 
 // One linear flow: every step edits the task created in the step before it, so
@@ -7,29 +8,28 @@ describe('Task actions', () => {
   let space: string
 
   beforeEach(() => {
-    resetData('onboarded').then((ids) => {
+    resetData('onboarded', 'member').then((ids) => {
       community = String(ids.community)
       space = String(ids.space)
     })
-    cy.loginAs('member')
   })
 
-  it('creates a task and sets its title, assignee, due date, and status', () => {
-    cy.visit(`/g/community/${community}/space/${space}/tasks`)
-    cy.get('[role=radio][aria-checked="true"]').contains('Tasks').should('exist')
-
-    // create the task
-    cy.intercept('POST', '/api/v2/document/GP%20Task').as('createTask')
-    cy.button('Add new').click()
-    cy.contains('[role=dialog] label', 'Title').parent().find('input').type('First Task')
-    cy.dialog('textarea').type('This is the description of the first task')
-    cy.button('Create').click()
-    cy.wait('@createTask').its('response.body.data.title').should('eq', 'First Task')
-
-    // open it from the space's task list
-    cy.intercept('POST', '/api/v2/document/GP%20Task/*/method/track_visit').as('trackVisit')
-    cy.contains('a', 'First Task').click()
-    cy.wait('@trackVisit')
+  it('marks a task visited and sets its title, assignee, due date, and status', () => {
+    // A space has no task list to create tasks from any more, so the task is created
+    // through the API and opened at its own URL.
+    cy.request('POST', '/api/v2/document/GP%20Task', {
+      title: 'First Task',
+      description: '<p>This is the description of the first task</p>',
+      project: space,
+    }).then(({ body }) => {
+      const task = String(body.data.name)
+      cy.intercept('POST', '/api/v2/document/GP%20Task/*/method/track_visit').as('trackVisit')
+      cy.visit(`/g/community/${community}/space/${space}/tasks/${task}`)
+      // The visit tracker follows the id the route names.
+      cy.wait('@trackVisit')
+        .its('request.url')
+        .should('include', `/GP%20Task/${task}/method/track_visit`)
+    })
 
     // Every edit below saves through the same endpoint, so one alias covers them all.
     // Separate aliases on an identical matcher would all capture the same requests and
@@ -43,7 +43,9 @@ describe('Task actions', () => {
 
     // assign it to the community's other member
     cy.selectCombobox('Assign a user', 'Second Member')
-    cy.wait('@saveTask').its('response.body.data.assigned_to').should('eq', 'member2@example.com')
+    cy.wait('@saveTask').then(({ response }) => {
+      expect(response?.body.data.assigned_to).to.eq(userId('secondMember'))
+    })
 
     // set a due date — Enter commits the typed date and closes the calendar, which
     // would otherwise stay open and overlay the Status control below it.

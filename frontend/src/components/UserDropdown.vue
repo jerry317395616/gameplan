@@ -15,9 +15,13 @@
 import { h, computed, ref, shallowRef } from 'vue'
 import { Dialog, Dropdown } from 'frappe-ui'
 import { settingsShortcutLabel, showSettingsDialog } from '@/components/Settings'
+import UnseenDot from '@/components/Changelog/UnseenDot.vue'
+import { hasUnseenEntries, openChangelog } from '@/data/changelog'
 import { useUser } from '@/data/users'
-import { session } from '@/data/session'
+import { logOut } from '@/data/session'
 import { useTheme } from '@/utils/useTheme'
+import { isAnonymousVisitor, loginUrl } from '@/utils/publicAccess'
+import { tasksAndPagesEnabled } from '@/data/tasksAndPages'
 
 const user = useUser()
 const { currentTheme, setTheme } = useTheme()
@@ -31,6 +35,7 @@ const dropdownItems = computed(() => [
   {
     icon: 'lucide-user',
     label: 'My Profile',
+    condition: () => !isAnonymousVisitor(),
     route: {
       name: 'PersonProfileProfile',
       params: { personId: user.user_profile },
@@ -39,21 +44,35 @@ const dropdownItems = computed(() => [
   {
     icon: 'lucide-bookmark',
     label: 'Bookmarks',
+    condition: () => !isAnonymousVisitor(),
     route: { name: 'Bookmarks' },
   },
   {
     icon: 'lucide-list-todo',
     label: 'Tasks',
+    condition: () => !isAnonymousVisitor(),
     route: { name: 'MyTasks' },
+    condition: () => tasksAndPagesEnabled.value,
   },
   {
     icon: 'lucide-files',
     label: 'Pages',
+    condition: () => !isAnonymousVisitor(),
     route: { name: 'MyPages' },
+    condition: () => tasksAndPagesEnabled.value,
+  },
+  {
+    icon: 'lucide-sparkles',
+    label: "What's new",
+    onClick: openChangelog,
+    slots: {
+      suffix: () => (hasUnseenEntries.value ? h(UnseenDot) : null),
+    },
   },
   {
     icon: 'lucide-settings',
     label: 'Settings',
+    condition: () => !isAnonymousVisitor(),
     onClick: () => showSettingsDialog(),
     slots: {
       suffix: () => h('span', { class: 'text-xs text-ink-gray-4' }, settingsShortcutLabel),
@@ -92,7 +111,8 @@ const dropdownItems = computed(() => [
   {
     icon: () => h('span', { class: 'lucide-credit-card' }),
     label: 'Subscription',
-    condition: () => user.isNotGuest && window.frappecloud_host && window.site_name,
+    condition: () =>
+      !isAnonymousVisitor() && user.isNotGuest && window.frappecloud_host && window.site_name,
     onClick: () => {
       window.open(`${window.frappecloud_host}/dashboard/subscription/${window.site_name}`, '_blank')
     },
@@ -100,13 +120,22 @@ const dropdownItems = computed(() => [
   {
     icon: 'lucide-arrow-left-right',
     label: 'Switch user',
-    condition: () => Boolean(loadDevUserList),
+    condition: () => !isAnonymousVisitor() && Boolean(loadDevUserList),
     onClick: openDevUserDialog,
   },
   {
     icon: 'lucide-log-out',
     label: 'Log out',
-    onClick: () => session.logout.submit().catch(() => {}),
+    condition: () => !isAnonymousVisitor(),
+    onClick: () => logOut().catch(() => {}),
+  },
+  {
+    icon: 'lucide-log-in',
+    label: 'Log in',
+    condition: isAnonymousVisitor,
+    onClick: () => {
+      window.location.href = loginUrl()
+    },
   },
 ])
 

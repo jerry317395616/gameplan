@@ -21,7 +21,14 @@ from gameplan.permissions import (
 	require_can_invite_guest,
 	require_can_manage_space_members,
 )
+from gameplan.public_payload import for_viewer
 from gameplan.utils.document import with_stored_document
+from gameplan.visibility import (
+	HasVisibility,
+	check_public_space_placement,
+	is_anonymous_eligible_space,
+	require_admin_to_publish,
+)
 
 DEFAULT_SPACE_ICON = "lucide-hash"
 PROJECT_TEAM_DOCTYPES = [
@@ -37,7 +44,7 @@ PROJECT_TEAM_DOCTYPES = [
 ]
 
 
-class GPProject(ManageMembersMixin, Archivable, Document):
+class GPProject(HasVisibility, ManageMembersMixin, Archivable, Document):
 	on_delete_cascade = [
 		"GP Task",
 		"GP Discussion",
@@ -48,6 +55,9 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 	]
 	on_delete_set_null = ["GP Notification"]
 
+	def as_dict(self, *args, **kwargs):
+		return for_viewer(self.doctype, super().as_dict(*args, **kwargs))
+
 	@staticmethod
 	def get_list_query(query):
 		return apply_project_query_filter(query)
@@ -57,18 +67,50 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 			self.icon = DEFAULT_SPACE_ICON
 
 	def before_insert(self):
+		self.set_default_visibility()
+		# The creator is always a member. Anyone else picked in the New Space dialog joins
+		# too, but only from the Space's Community, as the dialog offers, and never as admin.
+		community = (
+			set(frappe.get_all("GP Member", {"parenttype": "GP Team", "parent": self.team}, pluck="user"))
+			if self.team
+			else set()
+		)
+		requested = [row.user for row in self.members if row.user in community]
 		self.set("members", [])
-		self.append("members", {"user": frappe.session.user})
+		for user in dict.fromkeys([frappe.session.user, *requested]):
+			self.append("members", {"user": user})
 
 	def validate(self):
-		if self.flags.ignore_permissions or not self.team:
-			return
+		self.check_visibility_change_allowed()
+		check_public_space_placement(self)
 		# Covers both a new Space and a move. Creating a Space checks only the role, and
 		# any member of a private Space may manage it, so the Community needs its own check.
-		if self.has_value_changed("team") and not can_view_community(frappe.session.user, self.team):
+		if (
+			not self.flags.ignore_permissions
+			and self.team
+			and self.has_value_changed("team")
+			and not can_view_community(frappe.session.user, self.team)
+		):
 			frappe.throw(_("You do not have access to this community"), frappe.PermissionError)
 
+		before = self.get_doc_before_save()
+		if before and any(self.has_value_changed(field) for field in ("team", "archived_at")):
+			require_admin_to_publish(is_anonymous_eligible_space(before), is_anonymous_eligible_space(self))
+
+	def get_affected_space_names(self):
+		return [self.name]
+
+	def before_rename(self, old, new, merge=False):
+		frappe.throw(_("Use Merge to combine Spaces."), frappe.PermissionError)
+
+	def before_save(self):
+		self.record_visibility_change()
+
 	def on_update(self):
+		self.refresh_anonymous_readable_flags()
+		# Ignore client-supplied values of this derived field on every save.
+		self.is_anonymous_readable = frappe.db.get_value("GP Project", self.name, "is_anonymous_readable")
+		self.reconcile_access_after_visibility_change()
 		if not self.flags.in_insert and self.has_value_changed("team"):
 			self.update_project_team_references()
 
@@ -86,6 +128,7 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def move_to_team(self, team: str | None = None):
+		"""Move this Space to another Community. An empty `team` makes it uncategorized."""
 		# An empty team moves the Space to Uncategorized. "" and None mean the same.
 		team = team or None
 		if (self.team or None) == team:
@@ -99,7 +142,8 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def merge_with_project(self, project=None):
+	def merge_with_project(self, project: str | int | None = None):
+		"""Merge this Space into Space `project` and delete it. Needs manage rights on both."""
 		if not project:
 			return
 		# Coerce BEFORE comparing. GP Project autoincrements, so self.name is an int, while
@@ -112,6 +156,7 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 		self.require_can_manage_merge(target)
 		if not frappe.db.exists("GP Project", target):
 			frappe.throw(f'Invalid Project "{project}"')
+		require_admin_to_publish(is_anonymous_eligible_space(self), is_anonymous_eligible_space(target))
 		# Validation stays off: this doctype autoincrements, and validate_rename runs
 		# the new name through validate_name, which for an autoincrement doctype rewinds the
 		# table's sequence to the merge target's id — every subsequent insert would then
@@ -153,7 +198,8 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def invite_guest(self, email):
+	def invite_guest(self, email: str):
+		"""Invite `email` as a guest with access to this Space only."""
 		require_can_invite_guest(self)
 		# Trusted path: a space member invites a guest to this space. The role is
 		# hardcoded (non-escalating), so it bypasses invite_by_email's admin gate.
@@ -161,7 +207,8 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def remove_guest_invitation(self, invitation):
+	def remove_guest_invitation(self, invitation: str):
+		"""Withdraw this Space from a pending guest invitation (GP Invitation name)."""
 		require_can_invite_guest(self)
 		invitation = frappe.get_doc("GP Invitation", invitation)
 		projects = frappe.parse_json(invitation.projects or "[]")
@@ -178,7 +225,8 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def remove_guest(self, email):
+	def remove_guest(self, email: str):
+		"""Remove guest access to this Space for the user with `email`."""
 		require_can_invite_guest(self)
 		name = frappe.db.get_value("GP Guest Access", {"project": self.name, "user": email})
 		if name:
@@ -187,6 +235,7 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def track_visit(self):
+		"""Record that the current user visited this Space."""
 		self.require_view_access()
 		if frappe.flags.read_only:
 			return
@@ -205,19 +254,22 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def add_member(self, user):
+	def add_member(self, user: str):
+		"""Add `user` as a member of this Space. Needs rights to manage Space members."""
 		require_can_manage_space_members(self)
 		self.add_member_row(user)
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def remove_member(self, user):
+	def remove_member(self, user: str):
+		"""Remove `user` from this Space. Needs rights to manage Space members."""
 		require_can_manage_space_members(self)
 		self.remove_member_row(user)
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def join(self):
+		"""Join this Space as the current user."""
 		self.require_view_access()
 		self.add_member_row(frappe.session.user)
 
@@ -239,12 +291,14 @@ class GPProject(ManageMembersMixin, Archivable, Document):
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def leave(self):
+		"""Leave this Space as the current user."""
 		self.require_view_access()
 		self.remove_member_row(frappe.session.user)
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def archive(self):
+		"""Archive this Space and remove everyone's pins of it."""
 		super().archive()
 		# Everyone's pin, not just the archiver's. Archiving retires the Space for the
 		# whole site, so a pin left on another user's sidebar points at something they
@@ -320,6 +374,7 @@ def get_joined_spaces():
 
 @frappe.whitelist()
 def get_activity():
+	"""Return the latest activity time per accessible Space, as {space: timestamp}."""
 	from frappe.query_builder.functions import Max
 
 	activity_by_project = {}
@@ -356,6 +411,7 @@ def update_project_team_reference(doctype: str, project: str, team: str | None):
 
 @frappe.whitelist(methods=["POST"])
 def join_spaces(spaces: list[str | int] = None):
+	"""Join each Space in `spaces` as the current user."""
 	if not spaces:
 		return
 	for space in spaces:
@@ -364,6 +420,7 @@ def join_spaces(spaces: list[str | int] = None):
 
 @frappe.whitelist(methods=["POST"])
 def leave_spaces(spaces: list[str | int] = None):
+	"""Leave each Space in `spaces` as the current user."""
 	if not spaces:
 		return
 	for space in spaces:
@@ -372,6 +429,7 @@ def leave_spaces(spaces: list[str | int] = None):
 
 @frappe.whitelist(methods=["POST"])
 def track_visits(spaces: list[str | int] = None):
+	"""Record that the current user visited each Space in `spaces`."""
 	if not spaces:
 		return
 	for space in spaces:
@@ -380,6 +438,7 @@ def track_visits(spaces: list[str | int] = None):
 
 @frappe.whitelist(methods=["POST"])
 def track_visit(space: str | int):
+	"""Record that the current user visited Space `space`."""
 	frappe.get_doc("GP Project", str(space)).track_visit()
 
 
@@ -394,6 +453,7 @@ def mark_all_as_read(spaces: list[str | int] = None):
 
 @frappe.whitelist()
 def get_unread_count():
+	"""Return unread discussion counts per joined Space, as {space: count}."""
 	from frappe.query_builder.functions import Count
 
 	user = frappe.session.user

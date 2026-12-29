@@ -1,27 +1,42 @@
 <template>
   <Dialog title="Space access" v-model:open="show">
-    <template v-if="space">
+    <ScrollArea v-if="space" class="-m-1" viewport-class="max-h-[calc(100dvh-14rem)] p-1">
       <div class="mt-2 space-y-6">
         <section>
-          <div class="flex items-center justify-between gap-3">
-            <div>
-              <h3 class="text-base-medium text-ink-gray-7">Access</h3>
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="min-w-0">
+              <p class="text-base-medium text-ink-gray-8">{{ accessLabel }}</p>
               <p class="mt-1 text-p-sm text-ink-gray-5">{{ accessDescription }}</p>
+              <p v-if="!canChangeVisibility" class="mt-1 text-p-sm text-ink-gray-5">
+                Only Gameplan Admins can change this.
+              </p>
             </div>
-            <Badge>
-              <template #prefix>
-                <span :class="[accessIcon, 'size-3']" />
-              </template>
-              {{ accessLabel }}
-            </Badge>
+            <div class="flex shrink-0 items-center gap-2 self-end sm:self-auto">
+              <Button
+                v-if="canChangeVisibility"
+                label="Change visibility"
+                @click="showVisibilityDialog = true"
+              >
+                Change
+              </Button>
+            </div>
           </div>
+          <VisibilityDialog
+            v-model="showVisibilityDialog"
+            doctype="GP Project"
+            :name="space.name"
+            :title="space.title"
+            :visibility="space.visibility"
+            :community="getCommunity(space.team)"
+            @changed="spaceList.reload()"
+          />
         </section>
 
-        <section v-if="space.is_private" class="space-y-3">
+        <section v-if="isMemberAccess(space.visibility)" class="space-y-3">
           <div>
-            <h3 class="text-base-medium text-ink-gray-7">Users</h3>
+            <h3 class="text-base-medium text-ink-gray-7">Members</h3>
             <p class="mt-1 text-p-sm text-ink-gray-5">
-              Add community users who should be able to open this private space.
+              Add people from this Community who should read this Space.
             </p>
           </div>
 
@@ -39,7 +54,7 @@
               </template>
             </Combobox>
             <Button
-              class="ml-auto w-13 shrink-0"
+              class="ms-auto w-13 shrink-0"
               @click="addMember"
               :loading="spaces.runDocMethod.isLoading(space.name, 'add_member')"
             >
@@ -59,12 +74,13 @@
                 </div>
               </div>
             </div>
-            <EmptyStateBox v-if="!space.members.length" class="py-6">
-              <span class="lucide-users size-5 text-ink-gray-4" />
-              <div class="mt-2 text-p-sm text-ink-gray-5">
-                No users have been added to this private space.
-              </div>
-            </EmptyStateBox>
+            <EmptyStateBox
+              v-if="!space.members.length"
+              class="py-6"
+              icon="lucide-users"
+              title="No members yet"
+              description="Add people above so they can read this Space."
+            />
           </div>
         </section>
 
@@ -84,7 +100,7 @@
               @keydown.enter="invite"
             />
             <Button
-              class="ml-auto w-13 shrink-0"
+              class="ms-auto shrink-0"
               @click="invite"
               :loading="spaces.runDocMethod.isLoading(space.name, 'invite_guest')"
             >
@@ -103,7 +119,7 @@
                   {{ user.pending ? 'Pending invitation' : useUser(user.user).email }}
                 </div>
               </div>
-              <div v-if="canInvite" class="ml-auto flex">
+              <div v-if="canInvite" class="ms-auto flex">
                 <Tooltip :text="user.pending ? 'Delete invite' : 'Remove guest'">
                   <Button
                     :label="user.pending ? 'Delete invite' : 'Remove guest'"
@@ -118,22 +134,38 @@
             </div>
           </div>
         </section>
-        <ErrorMessage class="mt-2" :message="spaces.runDocMethod.error" />
+        <ErrorMessage
+          class="mt-2"
+          :message="
+            spaces.runDocMethod.error
+              ? errorText(spaces.runDocMethod.error, 'Could not update access to this space.')
+              : undefined
+          "
+        />
         <Dialog v-bind="removeDialog.options || {}" v-model:open="removeDialog.open" />
       </div>
-    </template>
+    </ScrollArea>
   </Dialog>
 </template>
 <script setup lang="ts">
 import { ref, computed, reactive, watch } from 'vue'
-import { Badge, Combobox, toast, Tooltip, TextInput, useDoctype, useList } from 'frappe-ui'
+import { Combobox, toast, Tooltip, TextInput, useDoctype, useList, ScrollArea } from 'frappe-ui'
 import EmptyStateBox from '@/components/EmptyStateBox.vue'
+import VisibilityDialog from '@/components/VisibilityDialog.vue'
 import UserAvatar from '@/components/UserAvatar.vue'
 import { getCommunity } from '@/data/communities'
-import { useSpace } from '@/data/spaces'
-import { useSessionUser, useUser, users } from '@/data/users'
+import { addableSpaceUsers, spaces as spaceList, useSpace } from '@/data/spaces'
+import { isGameplanAdmin, useSessionUser, useUser } from '@/data/users'
+import { errorText } from '@/utils'
 import { canInviteGuests, canManageSpace } from '@/utils/permissions'
 import { GPGuestAccess, GPInvitation, GPProject } from '@/types/doctypes'
+import {
+  isMemberAccess,
+  tierLabel,
+  visibilityDescription,
+  VISIBILITY_PUBLIC,
+  visibilityTier,
+} from '@/utils/visibility'
 
 const props = defineProps<{ spaceId: string }>()
 const show = defineModel<boolean>()
@@ -142,6 +174,8 @@ const spaces = useDoctype<GPProject>('GP Project')
 const sessionUser = useSessionUser()
 const canManageMembers = computed(() => canManageSpace(space.value, sessionUser))
 const canInvite = computed(() => canInviteGuests(space.value, sessionUser))
+const canChangeVisibility = computed(() => isGameplanAdmin(sessionUser))
+const showVisibilityDialog = ref(false)
 
 type GuestAccess = GPGuestAccess & { pending: false }
 let guests = useList<GuestAccess>({
@@ -182,24 +216,24 @@ let guestsAndInvites = computed(() => {
   return [...(guests.data || []), ...(pending.data || [])]
 })
 
-const accessLabel = computed(() => (space.value?.is_private ? 'Private' : 'Public'))
-const accessIcon = computed(() => (space.value?.is_private ? 'lucide-lock' : 'lucide-globe-2'))
+const spaceTier = computed(() => visibilityTier(space.value?.visibility))
+const isPublicSpace = computed(() => spaceTier.value === VISIBILITY_PUBLIC)
+const accessLabel = computed(() => tierLabel(spaceTier.value))
 const accessDescription = computed(() => {
-  if (space.value?.is_private) {
-    return 'Only selected community users and invited guests can view this space.'
-  }
-  return 'Every community user can view this space. Guests need an explicit invite.'
+  const description = visibilityDescription(
+    'GP Project',
+    spaceTier.value,
+    getCommunity(space.value?.team || ''),
+  )
+  return isPublicSpace.value ? description : `${description} Guests see it only when invited.`
 })
 
-let addableUsers = computed(() => {
-  let communityMembers = getCommunity(space.value?.team || '')?.members || []
-  let communityMemberNames = new Set(communityMembers.map((member) => member.user))
-
-  return (users.data || [])
-    .filter((user) => user.enabled && !space.value?.members.find((m) => m.user === user.name))
-    .filter((user) => user.isNotGuest && communityMemberNames.has(user.name))
-    .map((user) => ({ value: user.name, label: user.full_name }))
-})
+let addableUsers = computed(() =>
+  addableSpaceUsers(
+    space.value?.team || '',
+    (space.value?.members || []).map((m) => m.user),
+  ),
+)
 
 let selectedUser = ref<string | null>(null)
 let guestEmail = ref('')
@@ -270,8 +304,11 @@ function remove(user: GuestAccess | PendingInvitation) {
     }
   } else {
     removeDialog.options = {
-      title: 'Remove Guest User',
-      message: `${useUser(user.user).full_name} will lose access to this space.`,
+      title: 'Remove guest?',
+      // A public space stays readable to them; what goes is the guest grant itself.
+      message: isPublicSpace.value
+        ? `${useUser(user.user).full_name} will no longer be a guest of ${space.value?.title}. It is Public, so they can still read it.`
+        : `${useUser(user.user).full_name} will lose access to this space.`,
       actions: [
         {
           label: 'Remove',

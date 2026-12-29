@@ -1,10 +1,14 @@
 # Copyright (c) 2022, Frappe Technologies Pvt Ltd and contributors
 # For license information, please see license.txt
 
+from typing import Literal
+
 import frappe
+from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cstr
 
+from gameplan.gameplan.doctype.gp_draft.gp_draft import finish_draft
 from gameplan.gameplan.doctype.gp_notification.gp_notification import GPNotification
 from gameplan.gameplan.doctype.gp_unread_record.gp_unread_record import GPUnreadRecord
 from gameplan.mixins.activity import HasActivity
@@ -13,10 +17,21 @@ from gameplan.mixins.attachments import HasAttachments
 from gameplan.mixins.mentions import HasMentions
 from gameplan.mixins.reactions import HasReactions, get_reactions_on
 from gameplan.mixins.tags import HasTags
-from gameplan.permissions import content_has_permission, discussion_query_conditions
+from gameplan.permissions import can_highlight_comment, content_has_permission, discussion_query_conditions
+from gameplan.poll_blocks import insert_poll, sync_poll_block
+from gameplan.public_payload import for_viewer
 from gameplan.search_sqlite import enqueue_comment_reindex_on_move
-from gameplan.utils import get_document_revisions, remove_empty_trailing_paragraphs, url_safe_slug
-from gameplan.utils.document import with_stored_document
+from gameplan.utils import (
+	get_document_revisions,
+	html_to_text_preview,
+	remove_empty_trailing_paragraphs,
+	url_safe_slug,
+)
+from gameplan.utils.document import moved_to_another_space, with_stored_document
+from gameplan.visibility import is_anonymous_eligible_space, require_admin_to_publish
+
+# A poll posted on its own in the thread, not one inside a reply or the opening post.
+THREAD_POLLS = {"comment": ("is", "not set"), "opening_post": 0}
 
 
 class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTags, Document):
@@ -31,6 +46,8 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 		"Discussion Pinned",
 		"Discussion Unpinned",
 		"Discussion Moved",
+		"Comment Highlighted",
+		"Comment Unhighlighted",
 	]
 	mentions_field = "content"
 	tags_field = "content"
@@ -58,9 +75,10 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 		else:
 			d.last_unread_comment = "first_post"
 
+		# Not THREAD_POLLS: unread polls also include comment polls.
 		polls = frappe.db.get_all(
 			"GP Poll",
-			filters={"discussion": self.name, "creation": (">", last_visit)},
+			filters={"discussion": self.name, "opening_post": 0, "creation": (">", last_visit)},
 			order_by="creation asc",
 			limit=1,
 			pluck="name",
@@ -68,7 +86,8 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 		d.last_unread_poll = polls[0] if polls else None
 		d.is_bookmarked = self.is_bookmarked_by_current_user()
 		d.views = frappe.db.count("GP Discussion Visit", {"discussion": self.name})
-		return d
+		d.highlighted_reply = self.get_highlighted_reply()
+		return for_viewer(self.doctype, d)
 
 	def before_insert(self):
 		check_if_space_is_archived(self, action="create", content_type="discussions")
@@ -83,12 +102,24 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 		self.remove_all_bookmarks()
 		self.remove_all_activities()
 		self.remove_all_reactions()
-		self.update_discussions_count()
 		GPUnreadRecord.delete_unread_records_for_discussion(self.name)
 
+	def after_delete(self):
+		# Not in on_trash: that runs before the row is deleted, so the count would still include it.
+		self.update_discussions_count()
+
 	def validate(self):
+		before = self.get_doc_before_save()
+		if before and self.has_value_changed("project"):
+			require_admin_to_publish(
+				is_anonymous_eligible_space(before.project), is_anonymous_eligible_space(self.project)
+			)
 		self.sanitize_content()
+		self.store_mentions_as_user_ids()
 		self.title = self.title.strip()
+
+	def before_rename(self, old, new, merge=False):
+		frappe.throw(_("Discussions cannot be renamed or merged."), frappe.PermissionError)
 
 	def on_update(self):
 		self.notify_mentions()
@@ -96,11 +127,27 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 		self.attach_files_in_content()
 		self.sync_unread_records_on_move()
 		enqueue_comment_reindex_on_move(self)
+		self.sync_poll()
+		finish_draft(self)
+
+	def sync_poll(self):
+		"""Create, keep or remove the poll written into the opening post."""
+		if not self.has_value_changed("content"):
+			return
+		sync_poll_block(
+			self,
+			self.opening_post_poll(),
+			lambda draft: insert_poll(draft, discussion=self.name, opening_post=1),
+			_("A discussion's opening post can only have one poll"),
+		)
+
+	def opening_post_poll(self):
+		return frappe.db.get_value("GP Poll", {"discussion": self.name, "opening_post": 1})
 
 	def sync_unread_records_on_move(self):
 		# When a discussion moves to another space, realign its unread records so the count
 		# follows it instead of staying attributed to (and stuck in) the old space.
-		if self.has_value_changed("project"):
+		if moved_to_another_space(self):
 			GPUnreadRecord.update_project_for_discussion(self.name, self.project)
 
 	def before_save(self):
@@ -115,7 +162,8 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 		self.content = sanitize_content(self.content)
 
 	# Whitelisted Methods
-	@frappe.whitelist(methods=["GET"])
+	# nosemgrep: guest-whitelisted-method
+	@frappe.whitelist(allow_guest=True, methods=["GET"], rate_limit=None)
 	@with_stored_document
 	def thread_reactions(self):
 		"""Reactions on everything in this thread, for the thread page."""
@@ -125,11 +173,19 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 			pluck="name",
 		)
 		polls = frappe.get_all("GP Poll", filters={"discussion": self.name}, pluck="name")
-		return get_reactions_on({"GP Discussion": [self.name], "GP Comment": comments, "GP Poll": polls})
+		reactions = get_reactions_on({"GP Discussion": [self.name], "GP Comment": comments, "GP Poll": polls})
+		if frappe.session.user == "Guest":
+			return [
+				frappe._dict({key: value for key, value in row.items() if key != "user"}) for row in reactions
+			]
+		from gameplan.public_payload import for_guest
+
+		return for_guest(reactions)
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def track_visit(self):
+		"""Mark this discussion and its notifications as read for the current user."""
 		if frappe.flags.read_only:
 			return
 
@@ -155,6 +211,7 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def mark_as_unread(self):
+		"""Mark this discussion as unread for the current user."""
 		if frappe.flags.read_only:
 			return
 
@@ -162,17 +219,20 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 
 	@frappe.whitelist()
 	@with_stored_document
-	def get_revisions(self, fieldname="content"):
+	def get_revisions(self, fieldname: str = "content"):
+		"""Return the edit history of `fieldname` (default: content) on this discussion."""
 		return get_document_revisions(self.doctype, self.name, fieldname)
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def move_to_project(self, project):
+	def move_to_project(self, project: str | int):
+		"""Move this discussion to another Space (`project`) and update both Spaces' counts."""
 		return move_discussion(self, project)
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def close_discussion(self):
+		"""Close this discussion to new replies. No-op if it is already closed."""
 		if self.closed_at:
 			return
 		self.closed_at = frappe.utils.now()
@@ -183,6 +243,7 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def reopen_discussion(self):
+		"""Reopen this closed discussion. No-op if it is not closed."""
 		if not self.closed_at:
 			return
 		self.closed_at = None
@@ -192,7 +253,8 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def pin_discussion(self, pin_scope="Category"):
+	def pin_discussion(self, pin_scope: Literal["Category", "Space"] = "Category"):
+		"""Pin this discussion. `pin_scope` is "Category" (whole Community) or "Space"."""
 		if self.pinned_at:
 			return
 		self.pinned_at = frappe.utils.now()
@@ -204,6 +266,7 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def unpin_discussion(self):
+		"""Unpin this discussion. No-op if it is not pinned."""
 		if not self.pinned_at:
 			return
 		self.pinned_at = None
@@ -214,7 +277,49 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
+	def highlight_comment(self, comment: str):
+		self.check_can_highlight_comment()
+		frappe.db.get_value(self.doctype, self.name, "name", for_update=True)
+		reply = self.get_reply(comment)
+		if reply.highlighted_at:
+			return
+		for current in frappe.get_all(
+			"GP Comment",
+			filters={
+				"reference_doctype": self.doctype,
+				"reference_name": self.name,
+				"highlighted_at": ("is", "set"),
+			},
+			pluck="name",
+		):
+			self.clear_highlight(current)
+		frappe.db.set_value(
+			"GP Comment",
+			comment,
+			{"highlighted_by": frappe.session.user, "highlighted_at": frappe.utils.now()},
+			update_modified=False,
+		)
+		self.log_activity(
+			"Comment Highlighted", data={"comment": cstr(comment), "comment_owner": reply.owner}
+		)
+
+	@frappe.whitelist(methods=["POST"])
+	@with_stored_document
+	def unhighlight_comment(self, comment: str):
+		self.check_can_highlight_comment()
+		frappe.db.get_value(self.doctype, self.name, "name", for_update=True)
+		reply = self.get_reply(comment)
+		if not reply.highlighted_at:
+			return
+		self.clear_highlight(comment)
+		self.log_activity(
+			"Comment Unhighlighted", data={"comment": cstr(comment), "comment_owner": reply.owner}
+		)
+
+	@frappe.whitelist(methods=["POST"])
+	@with_stored_document
 	def add_bookmark(self):
+		"""Bookmark this discussion for the current user."""
 		if self.is_bookmarked_by_current_user():
 			return
 		frappe.new_doc("GP Bookmark", discussion=self.name, user=frappe.session.user).insert()
@@ -222,6 +327,7 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def remove_bookmark(self):
+		"""Remove the current user's bookmark on this discussion."""
 		bookmark = frappe.db.get_value("GP Bookmark", self.opening_post_bookmark_filters(), "name")
 		if not bookmark:
 			return
@@ -267,6 +373,58 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 	def opening_post_bookmark_filters(self):
 		return {"discussion": self.name, "user": frappe.session.user, "comment": ("is", "not set")}
 
+	def check_can_highlight_comment(self):
+		if not can_highlight_comment(frappe.session.user, self):
+			frappe.throw(
+				_("Only the author of this discussion can accept an answer."), frappe.PermissionError
+			)
+
+	def get_reply(self, comment):
+		reply = frappe.db.get_value(
+			"GP Comment",
+			{
+				"name": comment,
+				"reference_doctype": self.doctype,
+				"reference_name": self.name,
+				"deleted_at": ("is", "not set"),
+			},
+			["owner", "highlighted_at"],
+			as_dict=True,
+		)
+		if not reply:
+			frappe.throw(_("This comment does not belong to this discussion"))
+		return reply
+
+	def clear_highlight(self, comment):
+		frappe.db.set_value(
+			"GP Comment",
+			comment,
+			{"highlighted_by": None, "highlighted_at": None},
+			update_modified=False,
+		)
+
+	def get_highlighted_reply(self):
+		reply = frappe.db.get_value(
+			"GP Comment",
+			{
+				"reference_doctype": self.doctype,
+				"reference_name": self.name,
+				"deleted_at": ("is", "not set"),
+				"highlighted_at": ("is", "set"),
+			},
+			["name", "owner", "content", "highlighted_by", "highlighted_at"],
+			as_dict=True,
+		)
+		if not reply:
+			return None
+		return {
+			"name": cstr(reply.name),
+			"owner": reply.owner,
+			"content": html_to_text_preview(reply.content.replace("><", "> <"), 500),
+			"highlighted_by": reply.highlighted_by,
+			"highlighted_at": reply.highlighted_at,
+		}
+
 	def update_slug(self):
 		self.slug = url_safe_slug(self.title)
 
@@ -299,7 +457,7 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 		last_comment = get_last_post(
 			"GP Comment", {"reference_doctype": self.doctype, "reference_name": self.name}
 		)
-		last_poll = get_last_post("GP Poll", {"discussion": self.name, "comment": ("is", "not set")})
+		last_poll = get_last_post("GP Poll", THREAD_POLLS | {"discussion": self.name})
 
 		if last_comment and last_poll:
 			latest = last_comment if last_comment.creation > last_poll.creation else last_poll
@@ -322,7 +480,7 @@ class GPDiscussion(HasActivity, HasAttachments, HasMentions, HasReactions, HasTa
 		comments_count = frappe.db.count(
 			"GP Comment", {"reference_doctype": self.doctype, "reference_name": self.name}
 		)
-		polls_count = frappe.db.count("GP Poll", {"discussion": self.name, "comment": ("is", "not set")})
+		polls_count = frappe.db.count("GP Poll", THREAD_POLLS | {"discussion": self.name})
 		self.comments_count = comments_count + polls_count
 
 	def update_discussions_count(self):
@@ -357,6 +515,7 @@ def move_discussion(discussion, project):
 
 @frappe.whitelist(methods=["POST"])
 def move_discussions(discussions: list[dict]):
+	"""Move many discussions; each item is {"name", "project"}. Returns moved and failed lists."""
 	if not discussions:
 		return {"moved": [], "failed": [], "total": 0, "success_count": 0, "failure_count": 0}
 

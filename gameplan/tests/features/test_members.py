@@ -11,7 +11,7 @@ accounts, or send invites. The contract: only admins may call them.
 from unittest.mock import patch
 
 import frappe
-from frappe.tests.utils import FrappeTestCase
+from frappe.tests import IntegrationTestCase
 
 from gameplan.api import change_user_role, disable_user, get_user_info, invite_by_email
 from gameplan.tests.fixtures import (
@@ -21,9 +21,10 @@ from gameplan.tests.fixtures import (
 	create_space,
 	create_user,
 )
+from gameplan.visibility import VISIBILITY_MEMBER_ACCESS
 
 
-class TestMemberManagement(FrappeTestCase):
+class TestMemberManagement(IntegrationTestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
 
@@ -122,7 +123,7 @@ class TestMemberManagement(FrappeTestCase):
 		"""
 		member = create_member("sec_space_member@example.com")
 		team = create_community("Sec Team")
-		project = create_space("Sec Space", team.name, is_private=1)
+		project = create_space("Sec Space", team.name, visibility=VISIBILITY_MEMBER_ACCESS)
 		project.append("members", {"user": member.name})
 		project.save(ignore_permissions=True)
 

@@ -9,8 +9,8 @@
         <span class="font-medium text-ink-gray-8">
           {{ group.title }}
         </span>
-        <span class="ml-2 text-sm text-ink-gray-5">{{ group.tasks.length }}</span>
-        <span class="ml-auto hidden text-sm text-ink-gray-5 group-hover:inline">
+        <span class="ms-2 text-sm text-ink-gray-5">{{ group.tasks.length }}</span>
+        <span class="ms-auto hidden text-sm text-ink-gray-5 group-hover:inline">
           {{ isOpen[group.title] ? 'Collapse' : 'Expand' }}
         </span>
       </button>
@@ -60,13 +60,13 @@
                   </Dropdown>
                 </Tooltip>
                 <div
-                  class="ml-2.5 overflow-hidden text-ellipsis whitespace-nowrap text-base-medium leading-4 text-ink-gray-8"
+                  class="ms-2.5 overflow-hidden text-ellipsis whitespace-nowrap text-base-medium leading-4 text-ink-gray-8"
                 >
                   {{ d.title }}
                 </div>
               </div>
 
-              <div class="ml-6.5 mt-1.5 flex items-center">
+              <div class="ms-6.5 mt-1.5 flex items-center">
                 <div class="text-base text-ink-gray-5">#{{ d.name }}</div>
                 <div
                   v-if="$route.name != 'ProjectOverview' && d.project"
@@ -88,7 +88,7 @@
                   <div class="px-2 leading-none text-ink-gray-5">&middot;</div>
                   <div class="flex items-center">
                     <span class="lucide-calendar h-3 w-3 text-ink-gray-5" />
-                    <span class="ml-2 whitespace-nowrap text-base text-ink-gray-5">
+                    <span class="ms-2 whitespace-nowrap text-base text-ink-gray-5">
                       {{ dayjsLocal(d.due_date).format('D MMM') }}</span
                     >
                   </div>
@@ -104,7 +104,7 @@
                         'bg-surface-gray-8': d.priority === 'Low',
                       }"
                     ></div>
-                    <span class="ml-2 text-base text-ink-gray-5">
+                    <span class="ms-2 text-base text-ink-gray-5">
                       {{ d.priority }}
                     </span>
                   </div>
@@ -120,6 +120,12 @@
       </div>
     </div>
   </div>
+  <OfflineContentFallback
+    v-else-if="loadFailure"
+    class="mx-auto mt-6 max-w-2xl px-6"
+    v-bind="loadFailure"
+    @retry="tasks.reload()"
+  />
   <EmptyStateBox v-else>
     <template v-if="tasks.error">
       <ErrorMessage :message="tasks.error" />
@@ -131,17 +137,18 @@
   </EmptyStateBox>
 </template>
 <script setup lang="ts">
-import { h, ref, computed } from 'vue'
-import { Dropdown, LoadingIndicator, Tooltip, dayjsLocal, dialog } from 'frappe-ui'
+import { h, ref, computed, toValue } from 'vue'
+import { Dropdown, LoadingIndicator, Tooltip, dayjsLocal, useList, dialog } from 'frappe-ui'
 import EmptyStateBox from './EmptyStateBox.vue'
+import OfflineContentFallback from './OfflineContentFallback.vue'
 import TaskStatusIcon from './NewTaskDialog/TaskStatusIcon.vue'
-import { useList } from 'frappe-ui'
 import { GPTask } from '@/types/doctypes'
 import { getSpace } from '@/data/spaces'
 import { UseListOptions } from 'frappe-ui'
 import DropdownMoreOptions from './DropdownMoreOptions.vue'
 import { useSessionUser } from '@/data/users'
 import { canDeleteContent } from '@/utils/permissions'
+import { useLoadFailure } from '@/data/loadFailure'
 
 interface Props {
   groupByStatus?: boolean
@@ -178,8 +185,11 @@ const tasks = useList<GPTask>({
   filters: props.listOptions.filters,
   orderBy: props.listOptions.orderBy,
   limit: props.listOptions.pageLength,
-  cacheKey: ['Tasks', props.listOptions],
+  // Filters are usually a getter, which JSON-stringifies to `{}` and would give every task
+  // list the same cache entry. Key on the resolved filters; callers remount per filter set.
+  cacheKey: ['Tasks', toValue(props.listOptions.filters) ?? {}],
 })
+const loadFailure = useLoadFailure(tasks, 'tasks')
 
 const tasksByStatus = computed(() => {
   const grouped: Record<TaskStatus, GPTask[]> = {

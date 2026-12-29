@@ -9,9 +9,12 @@
 
     <!-- App-wide destinations sit directly under the logo, so their position never
          shifts with how many communities you belong to. -->
-    <div class="flex w-full shrink-0 flex-col items-center gap-0.5 border-t pt-3">
+    <div
+      v-if="visibleShortcuts.length"
+      class="flex w-full shrink-0 flex-col items-center gap-0.5 border-t pt-3"
+    >
       <SidebarRailItem
-        v-for="item in shortcuts"
+        v-for="item in visibleShortcuts"
         :key="item.label"
         :label="item.label"
         :description="item.description"
@@ -67,35 +70,67 @@
          avatar pinned to the bottom of the rail. -->
     <div v-else class="flex-1" />
 
-    <UserDropdown>
+    <!-- Offline sits just above the avatar: out of the way, but in the same place every
+         time. It opens Preferences, where saving for offline reading is set. -->
+    <Transition
+      enter-active-class="transition duration-150 ease-out"
+      enter-from-class="opacity-0 scale-90"
+      leave-active-class="transition duration-150 ease-in"
+      leave-to-class="opacity-0 scale-90"
+    >
+      <SidebarRailItem
+        v-if="!isOnline"
+        class="mb-2"
+        label="You're offline"
+        :description="offlineDescription"
+        icon="lucide-wifi-off"
+        variant="ghost"
+        @click="router.push({ name: 'SettingsTab', params: { tab: 'preferences' } })"
+      />
+    </Transition>
+
+    <!-- A visitor who is not signed in has no account to open; the header offers Log in. -->
+    <UserDropdown v-if="!isAnonymousVisitor()">
       <template #trigger="{ open }">
         <button
           type="button"
-          class="flex size-7 items-center justify-center rounded-full transition focus-visible:ring-0 focus-visible:focus-ring"
+          class="relative flex size-7 items-center justify-center rounded-full transition focus-visible:ring-0 focus-visible:focus-ring"
           :class="open ? '' : 'hover:opacity-90'"
-          aria-label="Account menu"
+          :aria-label="hasUnseenEntries ? 'Account menu, new updates to see' : 'Account menu'"
         >
           <UserAvatar v-if="sessionUser.name" :user="sessionUser.name" size="md" class="size-7" />
+          <!-- The rail-coloured padding cuts the dot out of the avatar. -->
+          <span
+            v-if="hasUnseenEntries"
+            class="absolute -right-1 -top-1 rounded-full bg-surface-sidebar p-0.5"
+          >
+            <UnseenDot />
+          </span>
         </button>
       </template>
     </UserDropdown>
   </SidebarRail>
 
-  <CustomizeSidebarDialog v-model="showCustomizeSidebarDialog" />
+  <CustomizeSidebarDialog v-if="!isAnonymousVisitor()" v-model="showCustomizeSidebarDialog" />
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, useTemplateRef, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRouter } from 'vue-router'
 import { useEventListener, useResizeObserver } from '@vueuse/core'
 import { SidebarRail, SidebarRailItem } from 'frappe-ui'
 import type { RouteLocationRaw } from 'vue-router'
 import { communityState } from '@/data/communityState'
+import { useActiveNavRoute } from '@/utils/navigationTarget'
+import { hasUnseenEntries } from '@/data/changelog'
+import UnseenDot from '../Changelog/UnseenDot.vue'
 import { activeCommunities } from '@/data/communities'
 import type { Community } from '@/data/communities'
 import { draftCount } from '@/data/drafts'
+import { isOnline } from '@/data/online'
+import { offlineDownloadsEnabled } from '@/data/offlineDownloads'
 import { unreadNotifications } from '@/data/notifications'
-import { currentSidebarBadgeStyle } from '@/data/sidebarPreferences'
+import { currentShowAllDiscussions, currentSidebarBadgeStyle } from '@/data/sidebarPreferences'
 import { getSpaceUnreadCount, spaces } from '@/data/spaces'
 import { memberCount, useSessionUser } from '@/data/users'
 import AppDropdown from '../AppDropdown.vue'
@@ -104,6 +139,7 @@ import CustomizeSidebarDialog from './CustomizeSidebarDialog.vue'
 import { showCustomizeSidebarDialog } from './customizeSidebar'
 import UserAvatar from '../UserAvatar.vue'
 import UserDropdown from '../UserDropdown.vue'
+import { isAnonymousVisitor } from '@/utils/publicAccess'
 
 interface RailShortcut {
   label: string
@@ -115,8 +151,8 @@ interface RailShortcut {
   unreadCount?: number
 }
 
-const route = useRoute()
 const router = useRouter()
+const activeRoute = useActiveNavRoute()
 const sessionUser = useSessionUser()
 
 const communityScrollEl = useTemplateRef<HTMLElement>('communityScrollEl')
@@ -133,6 +169,14 @@ const badgeStyle = computed<'count' | 'dot'>(() =>
   currentSidebarBadgeStyle.value === 'Dot' ? 'dot' : 'count',
 )
 
+const allDiscussionsShortcut = computed<RailShortcut>(() => ({
+  label: 'All Discussions',
+  icon: 'lucide-message-square-text',
+  isActive: isRoute('AllDiscussions', 'AllDiscussionsTab'),
+  route: { name: 'AllDiscussions' },
+  description: isAnonymousVisitor() ? undefined : 'From every community you have joined',
+}))
+
 const shortcuts = computed<RailShortcut[]>(() => [
   {
     label: 'Search',
@@ -140,6 +184,7 @@ const shortcuts = computed<RailShortcut[]>(() => [
     isActive: isRoute('Search'),
     route: { name: 'Search' },
   },
+  ...(currentShowAllDiscussions.value ? [allDiscussionsShortcut.value] : []),
   {
     label: 'People',
     icon: 'lucide-users-2',
@@ -169,6 +214,18 @@ const shortcuts = computed<RailShortcut[]>(() => [
   },
 ])
 
+const visibleShortcuts = computed(() =>
+  isAnonymousVisitor()
+    ? [...shortcuts.value.filter((item) => item.label === 'Search'), allDiscussionsShortcut.value]
+    : shortcuts.value,
+)
+
+const offlineDescription = computed(() =>
+  offlineDownloadsEnabled.value
+    ? 'Showing what is saved on this device'
+    : 'Saving for offline reading is off',
+)
+
 /** "3 drafts", "1 draft", or nothing at all when there is no count worth showing. */
 function countLabel(count: number, noun: string) {
   if (!count) return undefined
@@ -191,6 +248,7 @@ function isActiveCommunity(communityName: string) {
 // Sum unread counts per community once per spaces/unread change, instead of
 // re-scanning every space for each community on every render.
 const unreadByCommunity = computed(() => {
+  if (isAnonymousVisitor()) return {}
   const totals: Record<string, number> = {}
   for (const space of spaces.data || []) {
     if (space.archived_at || !space.team) continue
@@ -204,7 +262,7 @@ function getCommunityUnreadCount(communityId: string) {
 }
 
 function isRoute(...names: string[]) {
-  return names.includes(route.name?.toString() || '')
+  return names.includes(activeRoute.value.name?.toString() || '')
 }
 
 // Fade the community list under whichever edge still has content to scroll.

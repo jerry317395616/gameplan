@@ -3,6 +3,9 @@ import { dialog, useDoctype, useList } from 'frappe-ui'
 import { GPTeam, GPMember } from '@/types/doctypes'
 import { communityOrder } from './communityOrder'
 import { useSessionUser } from './users'
+import { isMemberAccess } from '@/utils/visibility'
+import { isAnonymousVisitor, loadAllPublicPages, publicListUrl } from '@/utils/publicAccess'
+import { sessionUserFromCookie } from '@/utils/sessionCookie'
 
 export interface CommunityMember extends Pick<GPMember, 'user' | 'is_admin'> {
   user: string
@@ -11,13 +14,14 @@ export interface CommunityMember extends Pick<GPMember, 'user' | 'is_admin'> {
 
 export interface Community extends Pick<
   GPTeam,
-  'name' | 'title' | 'icon' | 'image' | 'modified' | 'creation' | 'archived_at' | 'is_private'
+  'name' | 'title' | 'icon' | 'image' | 'modified' | 'creation' | 'archived_at' | 'visibility'
 > {
   members: CommunityMember[]
 }
 
 export let communities = useList<Community>({
   doctype: 'GP Team',
+  url: publicListUrl('GP Team'),
   fields: [
     'name',
     'title',
@@ -26,10 +30,10 @@ export let communities = useList<Community>({
     'modified',
     'creation',
     'archived_at',
-    'is_private',
+    'visibility',
     { members: ['user', 'is_admin'] },
   ],
-  orderBy: 'title asc',
+  orderBy: 'title asc, name asc',
   initialData: [],
   cacheKey: ['Communities', 'with-image'],
   limit: 999,
@@ -41,6 +45,8 @@ export let communities = useList<Community>({
   },
   immediate: true,
 })
+
+loadAllPublicPages(communities)
 
 export let availableCommunities = computed(() => {
   return (communities.data || []).filter((community) => !community.archived_at)
@@ -60,7 +66,8 @@ export let useCommunity = (communityId: MaybeRefOrGetter<string | undefined>) =>
   })
 }
 
-export let getCommunity = (communityId: string) => {
+export let getCommunity = (communityId: string | null | undefined) => {
+  if (!communityId) return undefined
   return (communities.data || []).find(
     (community) => community.name.toString() === communityId.toString(),
   )
@@ -94,7 +101,7 @@ export function leaveCommunity(community: Community) {
 /**
  * Ask before leaving. A public community is one click away again, but a private one's
  * view permission *is* its membership (backend `can_view_community`), so leaving hides
- * it and its Join action for good. Mirrors `confirmLeaveSpace`.
+ * it and its Join action for good.
  *
  * The dialog holds its loading state until the call settles and renders a rejection
  * inline, which is where the "last admin cannot leave" message lands.
@@ -102,8 +109,8 @@ export function leaveCommunity(community: Community) {
 export function confirmLeaveCommunity(community: Community) {
   dialog.confirm({
     title: `Leave "${community.title}"?`,
-    message: community.is_private
-      ? "This community is private. You won't be able to rejoin unless a member adds you back."
+    message: isMemberAccess(community.visibility)
+      ? "Only its members can see this community. You won't be able to rejoin unless a member adds you back."
       : 'Its spaces leave your sidebar. You can rejoin at any time.',
     confirmLabel: 'Leave',
     onConfirm: () => leaveCommunity(community),
@@ -111,7 +118,8 @@ export function confirmLeaveCommunity(community: Community) {
 }
 
 export function isCommunityJoined(community: Community) {
-  let user = getSessionUserFromCookie()
+  if (isAnonymousVisitor()) return true
+  let user = sessionUserFromCookie()
   if (!user) return false
   // Guests never become community members; the backend only returns communities that
   // hold a space they've been granted, so every fetched community is one they should
@@ -132,10 +140,4 @@ function sortCommunitiesByUserOrder(communities: Community[]) {
 
     return left.title.localeCompare(right.title)
   })
-}
-
-function getSessionUserFromCookie() {
-  let cookies = new URLSearchParams(document.cookie.split('; ').join('&'))
-  let user = cookies.get('user_id')
-  return user === 'Guest' ? null : user
 }

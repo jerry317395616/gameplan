@@ -6,8 +6,9 @@ from datetime import timedelta
 import frappe
 from frappe.model.document import Document, bulk_insert
 
-import gameplan
+from gameplan.permissions import get_audience_roles, users_who_can_view_space
 from gameplan.realtime import notify_unread_counts_changed
+from gameplan.visibility import is_member_access
 
 
 class GPUnreadRecord(Document):
@@ -130,7 +131,7 @@ class GPUnreadRecord(Document):
 			.set(UnreadRecord.is_unread, 0)
 			.where(
 				(UnreadRecord.user == user)
-				& (UnreadRecord.discussion == discussion)
+				& (UnreadRecord.discussion == str(discussion))
 				& (UnreadRecord.is_unread == 1)
 			)
 		)
@@ -145,7 +146,7 @@ class GPUnreadRecord(Document):
 			"GP Unread Record",
 			{
 				"user": user,
-				"discussion": discussion,
+				"discussion": str(discussion),
 				"comment": ["is", "not set"],
 			},
 			"name",
@@ -189,7 +190,7 @@ class GPUnreadRecord(Document):
 			.set(UnreadRecord.is_unread, 0)
 			.where(
 				(UnreadRecord.user == user)
-				& (UnreadRecord.project == project)
+				& (UnreadRecord.project == str(project))
 				& (UnreadRecord.is_unread == 1)
 			)
 		)
@@ -405,11 +406,11 @@ class GPUnreadRecord(Document):
 	@staticmethod
 	def _get_project_members(project_name):
 		"""Get all users who have access to the project"""
-		project = frappe.db.get_value("GP Project", project_name, ["name", "is_private"], as_dict=True)
+		project = frappe.db.get_value("GP Project", project_name, ["name", "visibility"], as_dict=True)
 
 		all_users = set()
 
-		if project.is_private:
+		if is_member_access(project.visibility):
 			members = frappe.qb.get_query(
 				"GP Member",
 				fields=["user"],
@@ -421,9 +422,7 @@ class GPUnreadRecord(Document):
 				"GP User Profile", filters={"enabled": 1}, fields=["user"]
 			).run(pluck=True)
 
-			for user in enabled_users:
-				if not gameplan.is_guest(user):
-					all_users.add(user)
+			all_users.update(enabled_users)
 
 		# Include guest users with explicit project access
 		guest_users = frappe.qb.get_query(
@@ -432,8 +431,10 @@ class GPUnreadRecord(Document):
 			filters={"project": project.name},
 		).run(pluck=True)
 		all_users.update(guest_users)
-
-		return list(all_users)
+		role_sets = get_audience_roles(all_users)
+		if not is_member_access(project.visibility):
+			all_users.difference_update(role_sets[1] - set(guest_users))
+		return users_who_can_view_space(all_users, project_name, role_sets=role_sets)
 
 	@staticmethod
 	def _notify_unread_counts_changed(users):

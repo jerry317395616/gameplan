@@ -1,13 +1,10 @@
 <template>
   <div class="body-container py-8">
-    <EmptyStateBox class="mx-auto max-w-2xl px-6">
-      <span class="lucide-folder-x mb-3 size-7 text-ink-gray-4" aria-hidden="true" />
-      <div class="text-base text-ink-gray-7">
-        {{ hasCommunityToJoin ? 'You have not joined a community' : 'No communities available' }}
-      </div>
-      <p class="mt-2 max-w-md text-center text-p-sm text-ink-gray-5">
-        {{ description }}
-      </p>
+    <EmptyStateBox
+      icon="lucide-folder-x"
+      :title="hasCommunityToJoin ? 'You have not joined a community' : 'No communities available'"
+      :description="description"
+    >
       <Button
         v-if="hasCommunityToJoin || canManageCommunities"
         class="mt-4"
@@ -29,15 +26,17 @@ import { useCanManageCommunities } from '@/composables/useCanManageCommunities'
 import { showCommunitiesSettings } from '@/components/Settings'
 import { availableCommunities } from '@/data/communities'
 import { useSessionUser } from '@/data/users'
+import { isMemberAccess } from '@/utils/visibility'
 
 const sessionUser = useSessionUser()
 const canManageCommunities = useCanManageCommunities()
 
-// This page is only reached with no community joined, so any public community the
-// user can see is one they can join from the Communities settings tab.
+// This page is only reached with no community joined, so any community open to every
+// signed-in user is one they can join from the Communities settings tab.
 const hasCommunityToJoin = computed(
   () =>
-    !sessionUser.isGuest && availableCommunities.value.some((community) => !community.is_private),
+    !sessionUser.isGuest &&
+    availableCommunities.value.some((community) => !isMemberAccess(community.visibility)),
 )
 
 const description = computed(() => {

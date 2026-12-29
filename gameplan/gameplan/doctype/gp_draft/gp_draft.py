@@ -9,14 +9,37 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import get_datetime, now_datetime
 
+from gameplan.poll_blocks import poll_draft_end
 from gameplan.utils.document import with_stored_document
+from gameplan.visibility import VISIBILITY_GENERAL
 
 # Edit drafts finish on the post or comment they edit; new-comment drafts finish on the
 # discussion or task they reply to.
 COMMIT_TARGET_DOCTYPES = ("GP Discussion", "GP Task", "GP Comment")
 
+# The name a client gives a draft when it starts one: 20 lowercase letters and digits.
+CLIENT_NAME = re.compile(r"[a-z0-9]{20}")
+
 
 class GPDraft(Document):
+	def before_insert(self):
+		# The v2 API skips naming hooks when the client supplies a name.
+		name = self.name
+		self._client_name = name
+		if not name:
+			return
+		if not isinstance(name, str) or not CLIENT_NAME.fullmatch(name):
+			frappe.throw(_("Invalid draft name"), frappe.ValidationError)
+		if frappe.db.exists("GP Deleted Draft", name):
+			frappe.throw(_("This draft was deleted"), frappe.DoesNotExistError)
+
+	def autoname(self):
+		if name := getattr(self, "_client_name", None):
+			self.name = name
+
+	def on_trash(self):
+		retire_draft_name(self.name)
+
 	def before_save(self):
 		from gameplan.utils.sanitizer import sanitize_content
 
@@ -34,7 +57,7 @@ class GPDraft(Document):
 
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
-	def schedule(self, scheduled_at):
+	def schedule(self, scheduled_at: str | datetime):
 		"""Publish this discussion draft later. The row stays a draft — still editable, still
 		auto-saved — with a time on it; `publish_due_drafts` turns it into a discussion at
 		that minute, as this user."""
@@ -46,6 +69,9 @@ class GPDraft(Document):
 		scheduled_at = get_datetime(scheduled_at)
 		if scheduled_at <= now_datetime():
 			frappe.throw(_("Pick a time in the future"))
+		poll_ends_at = poll_draft_end(self.content)
+		if poll_ends_at and poll_ends_at <= scheduled_at:
+			frappe.throw(_("The poll ends before this post goes out. Change one of the times."))
 		self.scheduled_at = scheduled_at
 		self.save()
 		return self.scheduled_at
@@ -53,6 +79,7 @@ class GPDraft(Document):
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def unschedule(self):
+		"""Cancel the scheduled publish time of this draft. Owner only."""
 		self.require_owner("schedule")
 		self.scheduled_at = None
 		self.save()
@@ -60,6 +87,7 @@ class GPDraft(Document):
 	@frappe.whitelist(methods=["POST"])
 	@with_stored_document
 	def publish(self):
+		"""Publish this discussion draft and delete it. Owner only. Returns the new discussion name."""
 		self.require_owner("publish")
 
 		if self.type == "Discussion":
@@ -88,12 +116,38 @@ class GPDraft(Document):
 		target.check_permission("write")
 		self.move_attachments_to(target)
 
-		cleaned = remove_query_params_from_images(target.content or "")
-		if cleaned != target.content:
-			target.content = cleaned
+		# a task keeps its text in description, the other targets in content
+		field = "description" if reference_doctype == "GP Task" else "content"
+		text = target.get(field) or ""
+		cleaned = remove_query_params_from_images(text)
+		if cleaned != text:
+			target.set(field, cleaned)
 			target.save()
 
 		self.delete()
+
+	def finish(self, doc):
+		"""Delete this draft now that `doc` holds its text: the post or comment it edited, or
+		the comment it replied with. See `finish_draft`."""
+		self.require_owner("finish")
+		if not self.wrote(doc):
+			frappe.throw(_("This draft is for something else"), frappe.ValidationError)
+		self.move_attachments_to(doc)
+		self.delete()
+
+	def wrote(self, doc) -> bool:
+		"""Whether `doc` is what this draft was written for: the document an edit draft edits,
+		or a new comment on what a reply draft replies to."""
+		if self.mode == "Edit":
+			target = (doc.doctype, doc.name)
+		elif self.type == "Comment" and doc.doctype == "GP Comment" and doc.flags.in_insert:
+			target = (doc.reference_doctype, doc.reference_name)
+		else:
+			return False
+		return bool(self.reference_doctype and self.reference_name) and (
+			self.reference_doctype,
+			str(self.reference_name),
+		) == (target[0], str(target[1]))
 
 	def move_attachments_to(self, doc):
 		attachments = frappe.qb.get_query(
@@ -107,6 +161,48 @@ class GPDraft(Document):
 				{"attached_to_doctype": doc.doctype, "attached_to_name": doc.name},
 				update_modified=False,
 			)
+
+
+def finish_draft(doc):
+	"""Delete the draft a write was composed in, in the same request as the write.
+
+	The client names its draft with a `draft` key beside the fields it saves, as in
+	`POST /api/v2/document/GP Comment {reference_doctype, reference_name, content, draft}`.
+	Saving the text and deleting its draft in one transaction means a reload can never find
+	a draft of text that was already posted. A name with no row yet is retired, so an
+	auto-save still on its way cannot create the draft afterwards.
+
+	GP Comment and GP Discussion call this at the end of `on_update`.
+	"""
+	name = doc.get("draft")
+	if not name:
+		return
+	# Once per request: a later save of this same object is not the draft's write.
+	doc.draft = None
+	# It comes straight from the request body. Anything but a name would reach the
+	# database as a filter.
+	if not isinstance(name, str):
+		frappe.throw(_("Invalid draft name"), frappe.ValidationError)
+
+	if frappe.db.exists("GP Draft", {"name": name}):
+		frappe.get_doc("GP Draft", name).finish(doc)
+	elif CLIENT_NAME.fullmatch(name):
+		retire_draft_name(name)
+
+	# Images uploaded into the draft point at its copy of the file (?fid=). The file now
+	# belongs to this document, so drop the pointer. Written straight to the database:
+	# another save would run every hook again and mark a new comment as edited.
+	content = doc.content or ""
+	cleaned = remove_query_params_from_images(content)
+	if cleaned != content:
+		doc.db_set("content", cleaned, update_modified=False)
+
+
+def retire_draft_name(name: str):
+	"""Remember a draft's name, so a stale tab or device cannot create the draft again."""
+	frappe.get_doc({"doctype": "GP Deleted Draft", "name": name}).insert(
+		ignore_permissions=True, ignore_if_duplicate=True
+	)
 
 
 def _keep_newest_singleton(filters: dict) -> str | None:
@@ -224,7 +320,7 @@ def get_my_drafts():
 		results = frappe.qb.get_query(
 			"GP Project",
 			filters={"name": ["in", list(project_ids)]},
-			fields=["name", "title", "team", "is_private"],
+			fields=["name", "title", "team", "visibility"],
 			ignore_permissions=False,
 		).run(as_dict=True)
 		projects = {str(p.name): p for p in results}
@@ -250,7 +346,7 @@ def get_my_drafts():
 					"space": r.project,
 					"space_title": project.title if project else None,
 					"community": project.team if project else None,
-					"is_private": project.is_private if project else 0,
+					"visibility": project.visibility if project else VISIBILITY_GENERAL,
 					"discussion": None,
 					"scheduled_at": r.scheduled_at,
 				}
@@ -274,7 +370,7 @@ def get_my_drafts():
 					"space": discussion.project,
 					"space_title": project.title,
 					"community": project.team,
-					"is_private": project.is_private,
+					"visibility": project.visibility,
 					"discussion": r.reference_name,
 				}
 			)
@@ -296,6 +392,7 @@ def schedule_draft(name: str, scheduled_at: str | datetime):
 
 @frappe.whitelist(methods=["POST"])
 def unschedule_draft(name: str):
+	"""Cancel the scheduled publish time of draft `name`. Owner only."""
 	frappe.get_doc("GP Draft", name).unschedule()
 
 
@@ -333,7 +430,10 @@ def publish_due_drafts():
 @frappe.whitelist(methods=["POST"])
 def commit_draft(name: str, reference_doctype: str, reference_name: str):
 	"""Finalize an edit/comment draft after its content has been saved onto the target.
-	See GPDraft.commit for the attachment-migration rationale."""
+	See GPDraft.commit for the attachment-migration rationale.
+
+	The app now names the draft in the write itself (`finish_draft`). This stays for tabs
+	still running an older build, and can go once those have reloaded."""
 	draft = frappe.get_doc("GP Draft", name)
 	draft.commit(reference_doctype, reference_name)
 

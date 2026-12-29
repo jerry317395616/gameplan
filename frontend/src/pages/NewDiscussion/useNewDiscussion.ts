@@ -1,34 +1,35 @@
 import { ref, computed, onMounted, provide, inject, watch, type InjectionKey } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
-import { call, useDoctype, dialog, dayjs, dayjsLocal, getConfig, toast } from 'frappe-ui'
+import { call, useDoctype, dayjsLocal, toast } from 'frappe-ui'
 import { useOwnedRouteWrites } from '@/composables/useOwnedRouteWrites'
-import { useDraftSync, type DraftPayload } from '@/data/useDraftSync'
+import { useDraftSync } from '@/data/useDraftSync'
+import { hasContent } from '@/data/draftStore'
 import { drafts } from '@/data/drafts'
 import { useGroupedSpaceOptions } from '@/data/groupedSpaces'
 import { canPostInSpace, getSpace } from '@/data/spaces'
+import { refuseOffline } from '@/data/offline/requests'
 import { useSessionUser, useUser } from '@/data/users'
 import { tags } from '@/data/tags'
-import { extractServerMessage, isEditorContentEmpty } from '@/utils'
-import { captureError } from '@/utils/errorReporting'
 import type { GPDiscussion } from '@/types/doctypes'
+import { errorText, hasPendingUpload, isEditorContentEmpty, toSiteTime } from '@/utils'
+import { isPollDraftReady, pollDraftInContent } from '@/components/PollBlock/poll-draft'
+import { captureError } from '@/utils/errorReporting'
+import { confirmDelete } from '@/utils/confirmDelete'
 
 const PUBLISH_DRAFT = 'gameplan.gameplan.doctype.gp_draft.gp_draft.publish_draft'
 const SCHEDULE_DRAFT = 'gameplan.gameplan.doctype.gp_draft.gp_draft.schedule_draft'
 const UNSCHEDULE_DRAFT = 'gameplan.gameplan.doctype.gp_draft.gp_draft.unschedule_draft'
-const SERVER_DATETIME = 'YYYY-MM-DD HH:mm:ss'
-
-function toSiteTime(localDateTime: string) {
-  const systemTimezone = getConfig('systemTimezone')
-  if (!systemTimezone) return dayjs(localDateTime).format(SERVER_DATETIME)
-  const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
-  return dayjs.tz(localDateTime, localTimezone).tz(systemTimezone).format(SERVER_DATETIME)
-}
 const LOADING_STATUS_DELAY_MS = 200
+const PUBLISH_FAILED = 'Could not publish. Your draft is saved.'
+const UNSYNCED_DRAFT =
+  'Could not save your draft to the server. Check your connection and try again.'
 const FLUSH_ATTEMPTS = 3
 
-/** Title or non-empty body — the threshold for persisting a draft at all. */
-function hasMeaningfulContent(payload: Partial<DraftPayload>): boolean {
-  return (payload.title ?? '').trim().length > 0 || !isEditorContentEmpty(payload.content)
+/** A failed publish, schedule or unschedule. `retry` repeats a publish; the others are
+ *  retried from the menu they started in. */
+export interface SubmitError {
+  message: string
+  retry?: () => void
 }
 
 export function useNewDiscussion() {
@@ -41,7 +42,7 @@ export function useNewDiscussion() {
   const communityId = computed(() => optionalParam(route.params.communityId))
 
   const errorMessage = ref<string | null>(null)
-  const publishError = ref<string | null>(null)
+  const submitError = ref<SubmitError | null>(null)
   const publishing = ref(false)
   const isPublishingSuccessfully = ref(false)
   const isDeletingDraft = ref(false)
@@ -53,9 +54,10 @@ export function useNewDiscussion() {
   const draftName = computed(() => (route.query.draft as string) || null)
 
   const draft = useDraftSync({
+    saveErrors: 'inline',
     identity: { type: 'Discussion', mode: 'New' },
     draftName,
-    canSave: hasMeaningfulContent,
+    canSave: hasContent,
     initialPayload: () => ({
       title: '',
       content: '',
@@ -65,13 +67,19 @@ export function useNewDiscussion() {
   })
 
   const draftData = draft.data
-  const isPersisted = computed(() => Boolean(draft.serverName.value))
+  const draftLoadFailed = draft.loadFailed
+  const retryDraftLoad = () => draft.reload()
+  // The composer shows an alert from a failed autosave until a save succeeds.
+  const saveFailed = computed(() => Boolean(draft.lastError.value))
+  const retrySave = async () => {
+    await draft.flush()
+  }
 
   const scheduledAt = ref<string | null>(null)
   const scheduling = ref(false)
   let scheduleVersion = 0
   watch(
-    () => draft.serverName.value,
+    () => (draft.saved.value ? draft.name.value : null),
     async (name) => {
       const version = ++scheduleVersion
       if (!name) {
@@ -116,8 +124,12 @@ export function useNewDiscussion() {
     },
   })
 
+  // A poll written into the post needs a question and two options, as in a reply.
+  const pollDraft = computed(() => pollDraftInContent(draftData.value?.content))
+  const pollReady = computed(() => !pollDraft.value || isPollDraftReady(pollDraft.value))
+  const uploading = computed(() => hasPendingUpload(draftData.value?.content))
   const canPublish = computed(() =>
-    Boolean(draftData.value?.project && draftData.value?.title?.trim()),
+    Boolean(draftData.value?.project && draftData.value?.title?.trim() && pollReady.value),
   )
 
   // Keep fast IndexedDB/server restores visually quiet, but expose a real status when a
@@ -160,8 +172,8 @@ export function useNewDiscussion() {
   function syncDraftToRoute(name: string) {
     runWhenOwned(() => {
       // A deferred sync could land after the composer moved on to a different draft; never
-      // point the URL at a row this composer no longer holds.
-      if (draft.serverName.value !== name) return
+      // point the URL at a draft this composer no longer holds.
+      if (draft.name.value !== name) return
       if (communityId.value) {
         router.replace({
           name: 'NewDiscussion',
@@ -194,7 +206,7 @@ export function useNewDiscussion() {
     router.replace({
       name: 'NewDiscussion',
       params: { communityId: targetCommunityId },
-      query: draftRouteQuery(draft.serverName.value || draftName.value, project),
+      query: draftRouteQuery(draft.saved.value ? draft.name.value : draftName.value, project),
     })
     return true
   }
@@ -257,8 +269,8 @@ export function useNewDiscussion() {
   // connection that is fine. A push that actually threw stops us on the first attempt.
   async function flushUntilPushed(): Promise<boolean> {
     for (let attempt = 0; attempt < FLUSH_ATTEMPTS; attempt++) {
-      await draft.flush()
-      if (!draft.serverName.value || !draft.dirty.value) return true
+      await draft.flush({ allowEmptyBody: true })
+      if (!draft.saved.value || !draft.dirty.value) return true
       if (draft.lastError.value) return false
     }
     return false
@@ -268,27 +280,28 @@ export function useNewDiscussion() {
   // row is deleted server-side by publish, so we only forget the local copy afterwards.
   async function publish() {
     hasInteracted.value = true
-    publishError.value = null
-    if (!validateDraft(true)) return
+    submitError.value = null
+    // Offline the draft stays; publishing waits for the connection.
+    if (refuseOffline()) return
+    if (!validateDraft(true) || uploading.value) return
 
     publishing.value = true
     try {
       if (!(await flushUntilPushed())) {
         captureError(draft.lastError.value ?? new Error('Draft still unsynced after flush'), {
           action: 'publish-discussion-unsynced-draft',
-          draft: draft.serverName.value,
+          draft: draft.name.value,
         })
-        publishError.value =
-          'Could not save your draft to the server. Check your connection and try again.'
+        submitError.value = { message: UNSYNCED_DRAFT, retry: publish }
         publishing.value = false
         return
       }
 
       let discussionId: string | undefined
-      const draftRowName = draft.serverName.value
-      if (draft.serverName.value) {
+      const draftRowName = draft.saved.value ? draft.name.value : null
+      if (draftRowName) {
         isPublishingSuccessfully.value = true
-        discussionId = await call(PUBLISH_DRAFT, { name: draft.serverName.value })
+        discussionId = await call(PUBLISH_DRAFT, { name: draftRowName })
       } else {
         // No server row (e.g. the flush failed) — publish directly so nothing is lost.
         isPublishingSuccessfully.value = true
@@ -305,9 +318,9 @@ export function useNewDiscussion() {
       if (!discussionId) {
         captureError(new Error('Publishing returned no discussion'), {
           action: 'publish-discussion-no-id',
-          draft: draft.serverName.value,
+          draft: draft.name.value,
         })
-        publishError.value = 'Could not publish this post.'
+        submitError.value = { message: PUBLISH_FAILED, retry: publish }
         publishing.value = false
         return
       }
@@ -324,9 +337,9 @@ export function useNewDiscussion() {
         params: { communityId: targetCommunityId, spaceId, postId: discussionId },
       })
       tags.reload()
-    } catch (error: any) {
-      captureError(error, { action: 'publish-discussion', draft: draft.serverName.value })
-      publishError.value = extractServerMessage(error) || 'Could not publish this post.'
+    } catch (error) {
+      captureError(error, { action: 'publish-discussion', draft: draft.name.value })
+      submitError.value = { message: errorText(error, PUBLISH_FAILED), retry: publish }
       publishing.value = false
     } finally {
       isPublishingSuccessfully.value = false
@@ -334,17 +347,17 @@ export function useNewDiscussion() {
   }
 
   async function scheduleDraft(localDateTime: string) {
+    if (refuseOffline()) return false
     hasInteracted.value = true
-    publishError.value = null
+    submitError.value = null
     if (!validateDraft(true)) return false
     scheduling.value = true
     try {
-      if (!(await flushUntilPushed()) || !draft.serverName.value) {
-        publishError.value =
-          'Could not save your draft to the server. Check your connection and try again.'
+      if (!(await flushUntilPushed()) || !draft.saved.value) {
+        submitError.value = { message: UNSYNCED_DRAFT }
         return false
       }
-      const name = draft.serverName.value
+      const name = draft.name.value
       const serverTime = toSiteTime(localDateTime)
       await call(SCHEDULE_DRAFT, { name, scheduled_at: serverTime })
       scheduleVersion++
@@ -353,9 +366,9 @@ export function useNewDiscussion() {
       drafts.reload()
       await router.replace({ name: 'Drafts' })
       return true
-    } catch (error: any) {
-      captureError(error, { action: 'schedule-discussion', draft: draft.serverName.value })
-      publishError.value = extractServerMessage(error) || 'Could not schedule this post.'
+    } catch (error) {
+      captureError(error, { action: 'schedule-discussion', draft: draft.name.value })
+      submitError.value = { message: errorText(error, 'Could not schedule this post.') }
       return false
     } finally {
       scheduling.value = false
@@ -363,40 +376,48 @@ export function useNewDiscussion() {
   }
 
   async function unscheduleDraft() {
-    if (!draft.serverName.value) return
+    if (refuseOffline()) return
+    if (!draft.saved.value) return
     scheduling.value = true
     try {
-      await call(UNSCHEDULE_DRAFT, { name: draft.serverName.value })
+      await call(UNSCHEDULE_DRAFT, { name: draft.name.value })
       scheduleVersion++
       scheduledAt.value = null
       toast.success('Schedule removed. Your draft is still in Drafts.')
       drafts.reload()
-    } catch (error: any) {
-      captureError(error, { action: 'unschedule-discussion', draft: draft.serverName.value })
-      publishError.value = extractServerMessage(error) || 'Could not remove the schedule.'
+    } catch (error) {
+      captureError(error, { action: 'unschedule-discussion', draft: draft.name.value })
+      submitError.value = { message: errorText(error, 'Could not remove the schedule.') }
     } finally {
       scheduling.value = false
     }
   }
 
   async function deleteDraft() {
-    if (!draftData.value || !hasMeaningfulContent(draftData.value)) {
-      isDeletingDraft.value = true
-      await draft.clear()
-      leaveDraft()
+    if (!draftData.value || !hasContent(draftData.value)) {
+      await clearAndLeave().catch(() => toast.error('Could not delete the draft'))
       return
     }
 
-    dialog.danger({
+    confirmDelete({
+      worksOffline: true,
       title: 'Delete this draft?',
-      message: 'This will permanently delete the draft and cannot be undone.',
-      confirmLabel: 'Delete draft',
-      onConfirm: async () => {
-        isDeletingDraft.value = true
-        await draft.clear()
-        leaveDraft()
-      },
+      message: "The draft will be deleted. This can't be undone.",
+      // A refusal shows in the dialog, and the draft is kept.
+      onDelete: clearAndLeave,
     })
+  }
+
+  async function clearAndLeave() {
+    isDeletingDraft.value = true
+    let cleared = false
+    try {
+      // Offline, a draft on the server is kept, and the toast says why.
+      cleared = await draft.clear()
+    } finally {
+      if (!cleared) isDeletingDraft.value = false
+    }
+    if (cleared) leaveDraft()
   }
 
   function leaveDraft() {
@@ -425,7 +446,7 @@ export function useNewDiscussion() {
         try {
           await draft.flush()
         } catch (error) {
-          captureError(error, { action: 'draft-flush-on-leave', draft: draft.serverName.value })
+          captureError(error, { action: 'draft-flush-on-leave', draft: draft.name.value })
         }
       }
       return true
@@ -437,8 +458,11 @@ export function useNewDiscussion() {
     draftData,
     selectedSpace,
     canPublish,
-    isPersisted,
-    publishError,
+    pollDraft,
+    pollReady,
+    isPersisted: draft.saved,
+    uploading,
+    submitError,
     errorMessage,
     sessionUser,
     author,
@@ -447,6 +471,9 @@ export function useNewDiscussion() {
 
     // State
     isDraftLoading,
+    draftLoadFailed,
+    saveFailed,
+    retrySave,
     isComposerEditable,
     showDraftLoadingStatus,
     publishing,
@@ -461,6 +488,7 @@ export function useNewDiscussion() {
     scheduleDraft,
     unscheduleDraft,
     deleteDraft,
+    retryDraftLoad,
     handleTitleInput,
     handleTitleBlur,
     handleSpaceChange,

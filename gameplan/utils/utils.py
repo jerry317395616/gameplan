@@ -10,7 +10,7 @@ from typing import NamedTuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 import frappe
-from bleach import clean
+import nh3
 from bs4 import BeautifulSoup
 
 
@@ -163,13 +163,21 @@ def url_safe_slug(text):
 def html_to_text(html, ignore=None):
 	"""Strip HTML tags and unescape HTML entities"""
 
-	text = clean(html or "", tags=ignore or [], strip=True)
+	text = nh3.clean(html or "", tags=set(ignore or []))
 	text = unescape(text)
 	return text
 
 
-def html_to_text_preview(html, preview_length=50):
+def html_to_text_preview(html, preview_length=50, skip_quotes=False):
 	"""Convert HTML to text preview of 100 characters"""
+
+	if skip_quotes and html and "<blockquote" in html:
+		soup = BeautifulSoup(html, "html.parser")
+		for quote in soup.find_all("blockquote"):
+			quote.decompose()
+		# A post that is only a quote keeps the quote rather than showing nothing.
+		if soup.get_text().strip():
+			html = str(soup)
 
 	text = html_to_text(html)
 	text = text.strip()[:preview_length]

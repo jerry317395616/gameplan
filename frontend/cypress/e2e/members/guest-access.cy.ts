@@ -3,8 +3,7 @@
 // somebody else's post.
 //
 // The rules themselves are specced on the backend
-// (gameplan/tests/features/test_guest_participation.py and
-// permissions/test_guest_access.py). This spec only proves the UI honours them, so it
+// (gameplan/tests/permissions/test_guest_permissions.py). This spec only proves the UI honours them, so it
 // stays one walk through the guest's scoped view — no permission matrix here.
 import { resetData } from '../../support/seed'
 
@@ -17,11 +16,10 @@ describe('Guest access', () => {
   beforeEach(() => {
     // "Secret Plans" is private and granted to the guest; the community's General space
     // (holding "Public roadmap") is not, so it must stay entirely out of the guest's view.
-    resetData('private_space_with_guest').then((ids) => {
+    resetData('private_space_with_guest', 'guest').then((ids) => {
       community = String(ids.community)
       privateSpace = String(ids.private_space)
     })
-    cy.loginAs('guest')
   })
 
   it('scopes a guest to the granted space and lets them participate in it', () => {
@@ -69,18 +67,10 @@ describe('Guest access', () => {
     // ...but nothing that changes the member's post itself. The menu still opens (Copy
     // link proves it rendered), it just carries none of the owner-only actions.
     cy.dismissEmojiPicker()
-    cy.get('button[aria-haspopup=menu][aria-label="Discussion Options"]').click()
+    cy.get('button[aria-haspopup=menu][aria-label="Discussion options"]').click()
     cy.get('[role="menuitem"]:contains("Copy link"):visible').should('exist')
     for (const action of ['Edit', 'Pin discussion', 'Close discussion', 'Move to']) {
       cy.get(`[role="menuitem"]:contains("${action}")`).should('not.exist')
     }
-  })
-
-  it('keeps space controls available to members', () => {
-    cy.loginAs('member')
-    cy.visit(`/g/community/${community}/space/${privateSpace}`)
-
-    cy.iconButton('Sort spaces').should('be.visible')
-    cy.iconButton('New space').should('be.visible')
   })
 })

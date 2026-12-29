@@ -1,10 +1,20 @@
-import { computed, MaybeRefOrGetter, toValue } from 'vue'
-import { useCall, useList, useDoctype, dialog } from 'frappe-ui'
+import { computed, MaybeRefOrGetter, ref, toValue } from 'vue'
+import { dialog, toast, useCall, useDoctype, useList } from 'frappe-ui'
 import { GPProject, GPMember } from '@/types/doctypes'
+import { communities, getCommunity } from './communities'
+import { reloadDiscussionLists } from './discussions'
 import { getProjectUnreadCount, markSpacesAsRead } from './unreadCount'
-import { useSessionUser } from './users'
-import { canManageSpace, isGuest } from '@/utils/permissions'
+import { useSessionUser, users } from './users'
+import { canManageSpace, canMoveContentToSpace, isGuest } from '@/utils/permissions'
 import { readOnlyMode } from './readOnlyMode'
+import { isMemberAccess } from '@/utils/visibility'
+import {
+  fetchDoc,
+  isAnonymousVisitor,
+  loadAllPublicPages,
+  publicListUrl,
+} from '@/utils/publicAccess'
+import { errorText } from '@/utils'
 
 interface Member extends Pick<GPMember, 'user'> {}
 
@@ -15,7 +25,7 @@ export interface Space extends Pick<
   | 'icon'
   | 'team'
   | 'archived_at'
-  | 'is_private'
+  | 'visibility'
   | 'modified'
   | 'tasks_count'
   | 'discussions_count'
@@ -26,22 +36,23 @@ export interface Space extends Pick<
 
 export let spaces = useList<Space>({
   doctype: 'GP Project',
+  url: publicListUrl('GP Project'),
   fields: [
     'name',
     'title',
     'icon',
     'team',
     'archived_at',
-    'is_private',
+    'visibility',
     'modified',
-    'tasks_count',
     'discussions_count',
-    'team.title as team_title',
+    // Anonymous lists cannot read task counts or joined community titles.
+    ...(!isAnonymousVisitor() ? (['tasks_count', 'team.title as team_title'] as const) : []),
     { members: ['user'] },
   ],
   initialData: [],
   orderBy: 'title asc',
-  limit: 99999,
+  limit: isAnonymousVisitor() ? 1000 : 99999,
   cacheKey: 'spaces',
   transform(data) {
     for (let space of data) {
@@ -51,6 +62,26 @@ export let spaces = useList<Space>({
   },
   immediate: true,
 })
+
+loadAllPublicPages(spaces)
+
+/**
+ * A failed request leaves the list empty, which reads the same as a community with no
+ * spaces. Callers check this before saying a space is missing or that there are none.
+ * Cached rows still count as loaded when only a refresh fails.
+ */
+export const spacesStatus = computed<'loading' | 'ready' | 'failed'>(() => {
+  if (spaces.data?.length) return 'ready'
+  if (spaces.error) return 'failed'
+  return spaces.isFinished ? 'ready' : 'loading'
+})
+
+export const communityDataError = computed<unknown>(() => {
+  if (spacesStatus.value === 'failed') return spaces.error
+  return communities.error && !communities.data?.length ? communities.error : null
+})
+
+export const reloadCommunityData = () => Promise.all([communities.reload(), spaces.reload()])
 
 export function useSpace(name: MaybeRefOrGetter<string | undefined>) {
   return computed(() => {
@@ -83,6 +114,12 @@ export function useSpacePermissions(spaceId: MaybeRefOrGetter<string | undefined
   const isGuestUser = computed(() => isGuest(sessionUser))
   const canEditSpace = computed(() => !readOnlyMode && !isArchived.value)
   const canManageAccess = computed(() => !readOnlyMode && canManageSpace(space.value, sessionUser))
+  const canUnarchive = computed(
+    () =>
+      canManageAccess.value &&
+      Boolean(space.value) &&
+      canMoveContentToSpace(null, { ...space.value!, archived_at: undefined }, sessionUser),
+  )
   // Renaming a space, moving it, merging it, archiving or deleting it are all writes
   // on GP Project, which the backend gates with can_manage_space. canEditSpace only
   // says the space is writable at all (not archived, not read-only), so it is never
@@ -96,6 +133,7 @@ export function useSpacePermissions(spaceId: MaybeRefOrGetter<string | undefined
     canEditSpace,
     canEditSettings,
     canManageAccess,
+    canUnarchive,
     canChangeMembership,
     canMoveDiscussions,
   }
@@ -119,15 +157,42 @@ export function getSpace(name: string) {
   return spaces.data?.find((space) => space.name.toString() === name.toString()) ?? null
 }
 
+const spaceRequests = new Map<string, Promise<Space | null>>()
+
+export async function fetchSpace(name: string): Promise<Space | null> {
+  const existing = getSpace(name)
+  if (existing) return existing
+  const key = String(name)
+  const inFlight = spaceRequests.get(key)
+  if (inFlight) return inFlight
+
+  const request = (async () => {
+    try {
+      const doc = await fetchDoc<Space>('GP Project', name)
+      if (!doc?.name) return null
+      doc.name = doc.name.toString()
+      doc.members ??= []
+      if (spaces.data && !spaces.data.some((s) => s.name.toString() === doc.name)) {
+        spaces.data.push(doc)
+      }
+      return doc
+    } catch {
+      return null
+    }
+  })()
+
+  spaceRequests.set(key, request)
+  request.finally(() => window.setTimeout(() => spaceRequests.delete(key), 1000))
+  return request
+}
+
 export const joinedSpaces = useCall<string[]>({
   url: '/api/v2/method/GP Project/get_joined_spaces',
   cacheKey: 'joinedSpaces',
   initialData: [],
+  // Nobody signed in has joined anything.
+  immediate: !isAnonymousVisitor(),
 })
-
-export function hasJoined(spaceId: MaybeRefOrGetter<string>) {
-  return joinedSpaces.data?.includes(toValue(spaceId))
-}
 
 export function getSpaceUnreadCount(spaceId: string) {
   return getProjectUnreadCount(spaceId)
@@ -145,52 +210,57 @@ const spaceDoctype = useDoctype<GPProject>('GP Project')
 // shared runMethod request so the two calls cannot cross-resolve each other's state.
 const spaceVisitApi = useDoctype<GPProject>('GP Project')
 
-export function joinSpace(space: Space) {
-  return spaceDoctype.runMethod
-    .submit({
-      method: 'join_spaces',
-      params: { spaces: [space.name] },
-    })
-    .then(() => {
-      joinedSpaces.reload()
-    })
+export const hasJoined = (spaceId: MaybeRefOrGetter<string>) =>
+  joinedSpaces.data?.includes(toValue(spaceId))
+
+function updateSpaceMembership(method: 'join_spaces' | 'leave_spaces', space: Space) {
+  return spaceDoctype.runMethod.submit({ method, params: { spaces: [space.name] } }).then(() => {
+    joinedSpaces.reload()
+  })
 }
 
-export function leaveSpace(space: Space) {
-  return spaceDoctype.runMethod
-    .submit({
-      method: 'leave_spaces',
-      params: { spaces: [space.name] },
-    })
-    .then(() => {
-      joinedSpaces.reload()
-    })
-}
+export const joinSpace = (space: Space) => updateSpaceMembership('join_spaces', space)
+export const leaveSpace = (space: Space) => updateSpaceMembership('leave_spaces', space)
 
-/**
- * Ask before leaving. Leaving a public space is reversible from the space itself, but a
- * private space's view permission *is* its membership (backend `can_view_space`), so the
- * moment you leave you can no longer see the space — or the Join action on it. Getting back
- * in needs another member (or a global admin) to add you, which is worth a warning up front.
- */
 export function confirmLeaveSpace(space: Space) {
   dialog.confirm({
     title: `Leave "${space.title}"?`,
-    message: space.is_private
-      ? "This space is private. You won't be able to rejoin unless a member adds you back."
+    message: isMemberAccess(space.visibility)
+      ? "Only its members can see this space. You won't be able to rejoin unless a member adds you back."
       : 'You can rejoin at any time.',
     confirmLabel: 'Leave',
     onConfirm: () => leaveSpace(space),
   })
 }
 
-export function archiveSpace(space: Space) {
+/**
+ * The space just archived from its own page. The sidebar drops archived spaces, so it keeps
+ * this one, dimmed, until the person leaves the page; otherwise the page they are on has no
+ * row in the sidebar. Space.vue clears it when that page goes away.
+ */
+const lingeringArchivedSpaceId = ref<string | null>(null)
+
+export function isLingeringArchivedSpace(spaceId: string) {
+  return lingeringArchivedSpaceId.value === spaceId
+}
+
+export function forgetArchivedSpace(spaceId: string) {
+  if (isLingeringArchivedSpace(spaceId)) lingeringArchivedSpaceId.value = null
+}
+
+// Pass `fromSpacePage` only from the space's own page, which is what clears the dimmed row.
+export function archiveSpace(space: Space, { fromSpacePage = false } = {}) {
   dialog.confirm({
-    title: 'Archive space',
-    message:
-      'You cannot create new discussions, pages or tasks in an archived space. It will remain read-only. You can unarchive it again at any time.',
+    title: `Archive ${space.title}?`,
+    message: 'The space becomes read-only, and its discussions no longer show in feeds.',
     confirmLabel: 'Archive',
-    onConfirm: () => spaceDoctype.runDocMethod.submit({ method: 'archive', name: space.name }),
+    onConfirm: async () => {
+      await spaceDoctype.runDocMethod.submit({ method: 'archive', name: space.name })
+      if (fromSpacePage) lingeringArchivedSpaceId.value = space.name
+      toast.success('Space archived', {
+        action: { label: 'Undo', onClick: () => undoArchiveSpace(space) },
+      })
+    },
   })
 }
 
@@ -203,11 +273,21 @@ export function unarchiveSpace(space: Space) {
 
 export function markAllAsRead(spaceIds: string[], groupTitle: string) {
   dialog.confirm({
-    title: 'Mark all as read',
-    message: `Are you sure you want to mark all discussions in ${groupTitle} as read? This action cannot be undone.`,
+    title: `Mark all discussions in ${groupTitle} as read?`,
+    message: 'Their unread counts will be cleared.',
     confirmLabel: 'Mark all as read',
-    onConfirm: () => markSpacesAsRead(spaceIds),
+    onConfirm: async () => {
+      await markSpacesAsRead(spaceIds)
+      // The rows carry their own read state, so an open Unread feed would keep them.
+      reloadDiscussionLists()
+    },
   })
+}
+
+function undoArchiveSpace(space: Space) {
+  unarchiveSpace(space).catch((error: unknown) =>
+    toast.error(errorText(error, `Could not unarchive ${space.title}.`)),
+  )
 }
 
 export function isDocMethodLoading(docname: string, method: string) {
@@ -216,4 +296,12 @@ export function isDocMethodLoading(docname: string, method: string) {
 
 export function isMethodLoading(method: string) {
   return spaceDoctype.runMethod.isLoading(method)
+}
+
+export function addableSpaceUsers(communityId: string, exclude: Iterable<string | undefined>) {
+  const members = new Set((getCommunity(communityId)?.members || []).map((m) => m.user))
+  const excluded = new Set(exclude)
+  return (users.data || [])
+    .filter((u) => u.enabled && u.isNotGuest && members.has(u.name) && !excluded.has(u.name))
+    .map((u) => ({ value: u.name, label: u.full_name }))
 }

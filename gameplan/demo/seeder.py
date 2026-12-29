@@ -24,6 +24,8 @@ from datetime import datetime, timedelta
 import frappe
 from frappe.utils import add_days, getdate, now_datetime
 
+from gameplan.visibility import VISIBILITY_GENERAL, tiers_for
+
 MAYA_EMAIL = "maya@moonhollow.studio"
 DEMO_EMAIL_DOMAIN = "@moonhollow.studio"
 DEMO_FILE_FOLDER = "Home/Gameplan Demo"
@@ -49,6 +51,7 @@ _ID_REFERENCE_KINDS: dict[str, dict[str, set[str]]] = {
 	"pin": {"on": {"space"}},
 	"visit": {"on": {"discussion"}},
 	"draft": {"space": {"space"}},
+	"archive": {"on": {"community", "space"}},
 }
 
 # Event fields holding a single user slug (declared by an earlier `user` event).
@@ -69,12 +72,18 @@ class Seeder:
 		self.anchor = getdate() if now_datetime().hour >= 10 else add_days(getdate(), -1)
 		# Symbolic id -> (doctype, name) for cross-referencing events.
 		self.refs: dict[str, tuple[str, str]] = {}
-		self.users: dict[str, str] = {}  # slug -> email
+		self.users: dict[str, str] = {}  # slug -> user ID
 		self.files: dict[str, str] = {}  # file name -> file_url
 		self.emojis: dict[str, str] = {}  # emoji slug -> image file_url
 		self.maya_last_visit: datetime | None = None
 		self.counts: dict[str, int] = {}
-		self._deferred_closes: dict[str, str] = {}  # discussion name -> closer email
+		self._deferred_closes: dict[str, str] = {}  # discussion name -> closer user ID
+		self._deferred_archives: list[tuple[str, str, str]] = []
+
+	@property
+	def maya(self) -> str | None:
+		"""Maya's user ID, once her user event has replayed."""
+		return self.users.get("maya")
 
 	# ---- public entry point -------------------------------------------------
 
@@ -129,6 +138,12 @@ class Seeder:
 
 			if not event_type:
 				continue
+			if event_type in {"community", "space"}:
+				if "is_private" in event:
+					problems.append(f"line {number}: use visibility instead of is_private")
+				doctype = "GP Team" if event_type == "community" else "GP Project"
+				if event.get("visibility", VISIBILITY_GENERAL) not in tiers_for(doctype):
+					problems.append(f"line {number}: invalid visibility tier")
 
 			problems.extend(
 				cls._reference_problems(number, event, event_type, ids, user_slugs, emoji_slugs, files_dir)
@@ -168,6 +183,9 @@ class Seeder:
 		for slug in cls._user_slug_references(event):
 			if slug not in user_slugs:
 				problems.append(f"line {number}: references unknown user slug {slug!r}")
+		for slug in event.get("admins", []):
+			if slug not in event.get("members", []):
+				problems.append(f"line {number}: community admin {slug!r} must also be a member")
 
 		file_names = {event.get(field) for field in _FILE_NAME_FIELDS if event.get(field)}
 		for kind, key in cls._placeholders(event):
@@ -208,6 +226,8 @@ class Seeder:
 		"""Every user slug the event names, from whichever field carries it."""
 		slugs = [event.get(field) for field in _USER_SLUG_FIELDS]
 		slugs += event.get("members") or []
+		slugs += event.get("admins") or []
+		slugs += event.get("guests") or []
 		changes = event.get("changes")
 		if isinstance(changes, dict):
 			slugs.append(changes.get("assigned_to"))
@@ -237,6 +257,7 @@ class Seeder:
 
 		self._apply_deferred_closes()
 		self._finalize_maya_read_state()
+		self._apply_deferred_archives()
 
 	# ---- dispatch -----------------------------------------------------------
 
@@ -251,6 +272,7 @@ class Seeder:
 		# Track notifications produced by this event so we can backdate them to the
 		# event's virtual time (side-effect notifications are stamped at wall clock).
 		max_notification_before = self._max_notification_id()
+		started_at = now_datetime()
 
 		frappe.set_user(actor)
 		try:
@@ -259,7 +281,7 @@ class Seeder:
 			frappe.set_user("Administrator")
 
 		if ts is not None:
-			self._backdate_new_notifications(max_notification_before, ts)
+			self._backdate_new_notifications(max_notification_before, started_at, ts)
 		self.counts[event_type] = self.counts.get(event_type, 0) + 1
 
 	# ---- event handlers -----------------------------------------------------
@@ -270,7 +292,7 @@ class Seeder:
 		first, _, last = full_name.partition(" ")
 		avatar = self._file_url(event["avatar"]) if event.get("avatar") else None
 
-		frappe.get_doc(
+		user = frappe.get_doc(
 			{
 				"doctype": "User",
 				"email": email,
@@ -284,27 +306,30 @@ class Seeder:
 				"roles": [{"role": event["role"]}],
 			}
 		).insert(ignore_permissions=True)
-		self.users[event["slug"]] = email
-		self.refs[event["id"]] = ("User", email)
+		self.users[event["slug"]] = user.name
+		self.refs[event["id"]] = ("User", user.name)
 
 		# The User after_insert hook auto-creates the profile; enrich it.
-		profile = frappe.get_doc("GP User Profile", {"user": email})
+		profile = frappe.get_doc("GP User Profile", {"user": user.name})
 		profile.bio = event.get("bio")
 		profile.image = avatar
 		if event.get("cover"):
 			profile.cover_image = self._file_url(event["cover"])
 		profile.save(ignore_permissions=True)
-		self._backdate("User", email, ts)
+		self._backdate("User", user.name, ts)
 
 	def _event_community(self, event, actor, ts):
-		members = [{"user": self.users[s], "status": "Accepted"} for s in event.get("members", [])]
+		members = [
+			{"user": self.users[s], "is_admin": int(s in event.get("admins", []))}
+			for s in event.get("members", [])
+		]
 		team = frappe.get_doc(
 			{
 				"doctype": "GP Team",
 				"name": event["slug"],
 				"title": event["title"],
 				"icon": event.get("icon"),
-				"is_private": 1 if event.get("is_private") else 0,
+				"visibility": event.get("visibility", VISIBILITY_GENERAL),
 				"image": self._file_url(event["logo"]) if event.get("logo") else None,
 				"members": members,
 			}
@@ -326,11 +351,16 @@ class Seeder:
 				"team": team,
 				"icon": event.get("icon"),
 				"description": event.get("description"),
-				"is_private": 1 if event.get("is_private") else 0,
+				"visibility": event.get("visibility", VISIBILITY_GENERAL),
 			}
-		).insert(ignore_permissions=True)
+		)
+		space.insert(ignore_permissions=True)
 		space.extend("members", members)
 		space.save(ignore_permissions=True)
+		for slug in event.get("guests", []):
+			frappe.get_doc(
+				doctype="GP Guest Access", user=self.users[slug], project=space.name, team=team
+			).insert(ignore_permissions=True)
 		self.refs[event["id"]] = ("GP Project", space.name)
 		self._backdate("GP Project", space.name, ts)
 
@@ -482,6 +512,20 @@ class Seeder:
 		poll.submit_vote(event["option"])
 		self._touch("GP Poll", poll.name, ts)
 
+	def _event_archive(self, event, actor, ts):
+		# Replay the existing content first. Archiving earlier would block later saves.
+		doctype, name = self._ref(event["on"])
+		self._deferred_archives.append((doctype, name, actor))
+
+	def _apply_deferred_archives(self):
+		previous = frappe.session.user
+		try:
+			for doctype, name, actor in self._deferred_archives:
+				frappe.set_user(actor)
+				frappe.get_doc(doctype, name).archive()
+		finally:
+			frappe.set_user(previous)
+
 	def _event_bookmark(self, event, actor, ts):
 		doc = frappe.get_doc(
 			{"doctype": "GP Bookmark", "user": actor, "discussion": self._ref_name(event["on"])}
@@ -527,7 +571,7 @@ class Seeder:
 				{"last_visit": ts, "creation": ts, "modified": ts},
 				update_modified=False,
 			)
-		if actor == MAYA_EMAIL:
+		if actor == self.maya:
 			if self.maya_last_visit is None or ts > self.maya_last_visit:
 				self.maya_last_visit = ts
 
@@ -571,13 +615,13 @@ class Seeder:
 		(
 			frappe.qb.update(Notification)
 			.set(Notification.read, 1)
-			.where((Notification.to_user == MAYA_EMAIL) & (Notification.creation < str(self.maya_last_visit)))
+			.where((Notification.to_user == self.maya) & (Notification.creation < str(self.maya_last_visit)))
 		).run()
 		# Flip the newest few back to unread AFTER the read-marking and the visit
 		# replay (track_visit clears notifications per discussion as a side effect).
 		newest = frappe.get_all(
 			"GP Notification",
-			filters={"to_user": MAYA_EMAIL},
+			filters={"to_user": self.maya},
 			order_by="creation desc",
 			limit=4,
 			pluck="name",
@@ -678,14 +722,18 @@ class Seeder:
 		return (result and result[0][0]) or 0
 
 	@staticmethod
-	def _backdate_new_notifications(previous_max_id: int, ts: datetime):
+	def _backdate_new_notifications(previous_max_id: int, started_at: datetime, ts: datetime):
 		# Notifications are created as side effects at wall-clock time; realign the
 		# ones this event just produced so Maya's read-state heuristic is meaningful.
+		# A reaction re-lights its post's existing row instead of adding one, so rows
+		# this event only updated get the event's time as their `modified` too.
 		frappe.db.sql(
 			"""
 			UPDATE `tabGP Notification`
-			SET creation = %(ts)s, modified = %(ts)s
-			WHERE CAST(name AS UNSIGNED) > %(prev)s
+			SET
+				creation = CASE WHEN CAST(name AS UNSIGNED) > %(prev)s THEN %(ts)s ELSE creation END,
+				modified = %(ts)s
+			WHERE CAST(name AS UNSIGNED) > %(prev)s OR modified >= %(started_at)s
 			""",
-			{"ts": ts, "prev": previous_max_id},
+			{"ts": ts, "prev": previous_max_id, "started_at": started_at},
 		)

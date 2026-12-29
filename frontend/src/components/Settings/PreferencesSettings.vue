@@ -56,6 +56,13 @@
           </SettingsRow>
 
           <SettingsRow
+            title="All Discussions"
+            description="Add a feed of discussions from every community you have joined"
+          >
+            <Switch v-model="showAllDiscussions" />
+          </SettingsRow>
+
+          <SettingsRow
             title="Space sorting"
             description="Choose how spaces are ordered in the current community sidebar"
           >
@@ -91,6 +98,11 @@
 
         <QuickReactionsEditor class="mt-2" />
       </section>
+
+      <section v-if="!sessionUser.isGuest">
+        <h2 class="text-md-semibold text-ink-gray-8">Offline</h2>
+        <OfflineSettingsPanel class="mt-2" />
+      </section>
     </div>
   </PanelBody>
 
@@ -109,10 +121,12 @@ import CustomizeSidebarDialog from '@/components/AppRail/CustomizeSidebarDialog.
 import { resetQuickReactionEmojis } from '@/data/reactionPreferences'
 import {
   currentHideInactiveSpaces,
+  currentShowAllDiscussions,
   currentSidebarBadgeStyle,
   currentSpaceSidebarSort,
   setHideInactiveSpaces,
-  setSidebarBadgeStyle,
+  setShowAllDiscussions,
+  applySidebarBadgeStyle,
   setSpaceSidebarSort,
   type SidebarBadgeStyle,
   type SpaceSidebarSort,
@@ -122,6 +136,7 @@ import { useTheme, type Theme } from '@/utils/useTheme'
 import { useCursorStyle, type CursorStyle } from '@/utils/useCursorStyle'
 import type { GPUserProfile } from '@/types/doctypes'
 import QuickReactionsEditor from './QuickReactionsEditor.vue'
+import OfflineSettingsPanel from './OfflineSettingsPanel.vue'
 
 const sessionUser = useSessionUser()
 const { currentTheme, setTheme } = useTheme()
@@ -172,6 +187,11 @@ const hideInactiveSpaces = computed({
   set: (value: boolean) => setHideInactiveSpaces(value),
 })
 
+const showAllDiscussions = computed({
+  get: () => currentShowAllDiscussions.value,
+  set: (value: boolean) => setShowAllDiscussions(value),
+})
+
 const selectedBadgeStyle = computed({
   get: () => currentSidebarBadgeStyle.value,
   set: saveBadgeStyle,
@@ -192,7 +212,7 @@ async function saveBadgeStyle(style: SidebarBadgeStyle) {
       name: profileName,
       sidebar_badge_style: style,
     })
-    setSidebarBadgeStyle(style)
+    applySidebarBadgeStyle(style)
     sessionUser.sidebar_badge_style = style
     toast.success('Sidebar preference saved')
   } catch {

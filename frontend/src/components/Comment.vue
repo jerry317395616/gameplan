@@ -22,7 +22,7 @@
         'sticky -top-px z-[1] -mx-3 px-3 sm:-mx-5 sm:px-5 sm:top-0': !isEditing,
       }"
     >
-      <UserProfileLink class="mr-3" :user="author.name">
+      <UserProfileLink class="me-3" :user="author.name">
         <UserAvatarWithHover class="sm:hidden" size="xl" :user="author.name" />
         <UserAvatarWithHover class="hidden sm:inline-flex" size="lg" :user="author.name" />
       </UserProfileLink>
@@ -35,36 +35,42 @@
           <span class="hidden md:inline">&nbsp;&middot;&nbsp;</span>
         </UserProfileLink>
         <div>
-          <Tooltip :text="dayjsLocal(comment.creation).format('D MMM YYYY [at] h:mm A')">
+          <Tooltip :text="fullTimestamp(comment.creation)">
             <time class="text-p-base text-ink-gray-5 sm:text-base" :datetime="comment.creation">
-              {{ dayjsLocal(comment.creation).fromNow() }}
+              {{ postTimestamp(comment.creation) }}
             </time>
           </Tooltip>
-          <Tooltip
-            v-if="comment.edited_at"
-            :text="dayjsLocal(comment.edited_at).format('D MMM YYYY [at] h:mm A')"
-          >
+          <Tooltip v-if="comment.edited_at" :text="`Edited ${fullTimestamp(comment.edited_at)}`">
             <span class="text-ink-gray-5"> &nbsp;&middot; Edited </span>
           </Tooltip>
-          <span v-if="isUpdating" class="italic text-ink-gray-5"> &nbsp;&middot; Sending... </span>
-          <div v-if="updateError">
-            &nbsp;&middot;
-            <span class="text-ink-red-7"> Error</span>
-          </div>
+          <Badge
+            v-if="isHighlighted"
+            class="ml-2 align-middle"
+            theme="gray"
+            variant="subtle"
+            size="md"
+            label="Accepted answer"
+          >
+            <template #prefix>
+              <span class="lucide-badge-check size-2.5" />
+            </template>
+          </Badge>
+          <span v-if="isUpdating" class="italic text-ink-gray-5"> &nbsp;&middot; Sending… </span>
         </div>
       </div>
       <Dropdown
         v-if="!isEditing && !isUpdating"
-        class="ml-auto print:hidden"
+        class="ms-auto print:hidden"
         align="end"
         :button="{
           icon: 'lucide-more-horizontal',
           variant: 'ghost',
-          label: 'Comment Options',
+          label: 'Comment options',
           disabled: isUpdating,
         }"
         :options="dropdownOptions"
       />
+      <StickyRowFade v-if="!isEditing" />
     </div>
     <div class="flex-1" :aria-busy="isDraftLoading" :inert="isDraftLoading">
       <div v-if="isDraftLoading" role="status" class="mb-2 text-sm text-ink-gray-5">
@@ -91,10 +97,11 @@
           }"
           :discardButtonProps="{
             onClick: () => discardEdit(),
+            disabled: isUpdating,
           }"
+          :error="updateErrorText"
         />
         <span class="text-base italic text-ink-gray-5" v-else> This message is deleted </span>
-        <ErrorMessage v-if="isEditing" class="mt-2" :message="updateError" />
         <div class="mt-3" v-if="!comment.deleted_at && !isEditing">
           <Reactions doctype="GP Comment" :name="comment.name" :read-only-mode="readOnlyMode" />
         </div>
@@ -111,12 +118,13 @@
 
 <script setup lang="ts">
 import { ref, computed, defineAsyncComponent } from 'vue'
-import { Dropdown, ErrorMessage, Tooltip, dayjsLocal } from 'frappe-ui'
+import { Dropdown, Tooltip } from 'frappe-ui'
 import { useDoctype, useList } from 'frappe-ui'
-import { copyToClipboard } from '@/utils'
+import { copyToClipboard, errorText, fullTimestamp, hasPendingUpload, postTimestamp } from '@/utils'
 import UserProfileLink from './UserProfileLink.vue'
 import CommentEditor from './editor/CommentEditor.vue'
 import Reactions from './Reactions.vue'
+import StickyRowFade from './StickyRowFade.vue'
 // Lazy: htmldiff-js + motion-v only load when a viewer opens edit history.
 const RevisionsDialog = defineAsyncComponent(() => import('./RevisionsDialog.vue'))
 import UserAvatarWithHover from './UserAvatarWithHover.vue'
@@ -124,11 +132,14 @@ import { GPBookmark, GPComment } from '@/types/doctypes'
 import { dialog } from 'frappe-ui'
 import { tags } from '@/data/tags'
 import { useDraftSync } from '@/data/useDraftSync'
+import { refuseOffline } from '@/data/offline/requests'
 import { useUser, useSessionUser } from '@/data/users'
 import type { Space } from '@/data/spaces'
 import { canDeleteContent, canEditContent } from '@/utils/permissions'
 import { postedPollInContent } from '@/components/PollBlock/poll-draft'
 import { captureError } from '@/utils/errorReporting'
+import { isAnonymousVisitor } from '@/utils/publicAccess'
+import { confirmDelete } from '@/utils/confirmDelete'
 
 interface Props {
   comment: GPComment
@@ -138,13 +149,30 @@ interface Props {
   bookmarks?: ReturnType<typeof useList<GPBookmark>>
   // Space the comment's thread belongs to, for community-admin delete moderation.
   space?: Space | null
+  canHighlight?: boolean
+  highlightedReply?: string | null
 }
 
 const props = defineProps<Props>()
+const emit = defineEmits<{
+  highlight: []
+  unhighlight: []
+}>()
+const isHighlighted = computed(() => props.highlightedReply === String(props.comment.name))
 const showRevisionsDialog = ref(false)
 const isEditing = ref(false)
 const isUpdating = ref(false)
-const updateError = ref(null)
+const updateError = ref<unknown>(null)
+// What failed, so the fallback text names it. The server's own message still wins.
+const failedAction = ref<'save' | 'discard'>('save')
+const updateErrorText = computed(() =>
+  updateError.value
+    ? errorText(
+        updateError.value,
+        `Couldn't ${failedAction.value} your changes. Your text is kept, so try again.`,
+      )
+    : null,
+)
 const author = computed(() => useUser(props.comment.owner))
 
 // While editing, the comment body is an auto-saved draft: it survives reloads and
@@ -174,14 +202,20 @@ const startEditing = () => {
 }
 
 const discardEdit = async () => {
-  isEditing.value = false
-  updateError.value = null
-  await draft.clear()
+  try {
+    // Offline, an edit saved to the server is kept, and the toast says why.
+    if (!(await draft.clear())) return
+    isEditing.value = false
+    updateError.value = null
+  } catch (error) {
+    failedAction.value = 'discard'
+    updateError.value = error
+  }
 }
 
 const updateComment = () => {
   const content = draftData.value?.content
-  if (!content?.trim()) return
+  if (!content?.trim() || hasPendingUpload(content) || refuseOffline()) return
 
   // Saving without the poll block deletes the poll and its votes, and a stray
   // Backspace is enough to remove the block, so ask first.
@@ -200,14 +234,17 @@ const updateComment = () => {
 
 const saveComment = async (content: string) => {
   isUpdating.value = true
+  failedAction.value = 'save'
   updateError.value = null
 
   try {
-    await props.comments.setValue.submit({
-      name: props.comment.name,
-      content,
-    })
-    await draft.commit()
+    await draft.commit((draftField) =>
+      props.comments.setValue.submit({
+        name: props.comment.name,
+        content,
+        ...draftField,
+      }),
+    )
     isEditing.value = false
     tags.reload()
   } catch (error) {
@@ -253,7 +290,8 @@ const dropdownOptions = computed(() => [
     label: 'Revisions',
     icon: 'lucide-rotate-ccw',
     onClick: () => (showRevisionsDialog.value = true),
-    condition: () => Boolean(props.comment.edited_at),
+    condition: () =>
+      !props.readOnlyMode && !isAnonymousVisitor() && Boolean(props.comment.edited_at),
   },
   {
     label: 'Copy link',
@@ -261,25 +299,39 @@ const dropdownOptions = computed(() => [
     onClick: () => copyLink(props.comment),
   },
   {
-    label: 'Bookmark',
-    icon: 'lucide-bookmark',
-    onClick: () => runBookmark('add_bookmark'),
-    condition: () => Boolean(props.bookmarks) && !isBookmarked.value && !props.comment.deleted_at,
+    label: isBookmarked.value ? 'Remove bookmark' : 'Bookmark',
+    icon: isBookmarked.value ? 'lucide-bookmark-minus' : 'lucide-bookmark',
+    onClick: () => runBookmark(isBookmarked.value ? 'remove_bookmark' : 'add_bookmark'),
+    condition: () =>
+      !isAnonymousVisitor() &&
+      Boolean(props.bookmarks) &&
+      (isBookmarked.value || !props.comment.deleted_at),
   },
   {
-    label: 'Remove Bookmark',
-    icon: 'lucide-bookmark',
-    onClick: () => runBookmark('remove_bookmark'),
-    condition: () => isBookmarked.value,
+    label: 'Accept as answer',
+    icon: 'lucide-badge-check',
+    onClick: () => emit('highlight'),
+    condition: () =>
+      props.canHighlight &&
+      !isHighlighted.value &&
+      !props.comment.deleted_at &&
+      !props.readOnlyMode,
   },
   {
-    label: 'Delete',
+    label: 'Remove accepted answer',
+    icon: 'lucide-badge-x',
+    onClick: () => emit('unhighlight'),
+    condition: () => props.canHighlight && isHighlighted.value && !props.readOnlyMode,
+  },
+  {
+    label: 'Delete…',
     icon: 'lucide-trash',
+    theme: 'red' as const,
     onClick: () => {
-      dialog.danger({
-        title: 'Delete comment',
-        message: 'Are you sure you want to delete this comment?',
-        onConfirm: () => props.comments.delete.submit({ name: props.comment.name }),
+      confirmDelete({
+        title: 'Delete this comment?',
+        message: "The comment will be deleted. This can't be undone.",
+        onDelete: () => props.comments.delete.submit({ name: props.comment.name }),
       })
     },
     condition: () =>

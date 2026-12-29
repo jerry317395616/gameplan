@@ -7,9 +7,19 @@
         icon-left="lucide-minus-circle"
         @click="stopPoll"
       >
-        Stop Poll
+        End poll
       </Button>
-      <Tooltip v-else-if="!embedded" text="This is a poll">
+      <Button
+        v-if="!embedded && !_poll.anonymous && !isAnonymousVisitor()"
+        variant="ghost"
+        @click="showDialog = true"
+      >
+        <template #prefix>
+          <span class="lucide-bar-chart-2 size-4 -rotate-90" aria-hidden="true" />
+        </template>
+        Results
+      </Button>
+      <Tooltip v-else-if="!embedded && !canStopPoll" text="This is a poll">
         <span class="lucide-bar-chart-2 h-4 w-4 -rotate-90" />
       </Tooltip>
       <Dropdown
@@ -18,7 +28,7 @@
         :button="{
           icon: 'lucide-more-horizontal',
           variant: 'ghost',
-          label: 'Poll Options',
+          label: 'Poll options',
         }"
         :options="dropdownOptions"
       />
@@ -36,7 +46,7 @@
       v-if="!embedded"
       class="sticky -top-px z-[1] -mx-2 flex items-center bg-surface-base px-2 pb-2 pt-2 text-base text-ink-gray-8 sm:top-0 sm:pt-14"
     >
-      <UserProfileLink class="mr-3" :user="owner.name">
+      <UserProfileLink class="me-3" :user="owner.name">
         <UserAvatarWithHover :user="owner.name" size="lg" />
       </UserProfileLink>
       <div class="md:flex md:items-center">
@@ -45,16 +55,17 @@
           <span class="hidden md:inline">&nbsp;&middot;&nbsp;</span>
         </UserProfileLink>
         <div>
-          <Tooltip :text="dayjsLocal(_poll.creation).format('D MMM YYYY [at] h:mm A')">
+          <Tooltip :text="fullTimestamp(_poll.creation)">
             <time class="text-ink-gray-5" :datetime="_poll.creation">
-              {{ dayjsLocal(_poll.creation).fromNow() }}
+              {{ postTimestamp(_poll.creation) }}
             </time>
           </Tooltip>
         </div>
       </div>
-      <div class="ml-auto flex items-center space-x-2">
+      <div class="ms-auto flex items-center space-x-2">
         <ReusePollActions />
       </div>
+      <StickyRowFade />
     </div>
     <div class="flex items-center gap-2">
       <div class="flex-1 text-base-semibold text-ink-gray-8">{{ _poll.title }}</div>
@@ -66,7 +77,12 @@
       <span v-if="_poll.multiple_answers"> Multiple answers &middot; </span>
       <span v-if="_poll.anonymous"> Anonymous &middot; </span>
       <span>{{ totalLabel }}</span>
-      <span v-if="_poll.stopped_at"> &middot; {{ stopTime }} </span>
+      <span v-if="_poll.stopped_at">
+        &middot;
+        <Tooltip :text="fullTimestamp(_poll.stopped_at)"
+          ><span>{{ stopTime }}</span></Tooltip
+        >
+      </span>
     </div>
     <!-- Twitter-style: once results are visible the row itself becomes the bar, with the
          share filled in behind the label. Capped to a readable measure — a bar spanning
@@ -151,48 +167,73 @@
     <!-- The tick moves optimistically, so a rejected vote has to say why it snapped back. -->
     <ErrorMessage class="-mt-2 mb-3" :message="voteError" />
     <Button
-      v-if="embedded && !_poll.anonymous"
+      v-if="embedded && !isAnonymousVisitor() && !_poll.anonymous"
       class="-mt-2"
       variant="ghost"
       @click="showDialog = true"
     >
       Show results
     </Button>
-    <div v-if="!embedded" class="mt-3">
+    <Button
+      v-if="embedded && !isStopped && isAnonymousVisitor()"
+      class="-mt-2 mb-3"
+      size="sm"
+      label="Log in to vote"
+      @click="goToLogin"
+    />
+    <div v-if="!embedded" class="mt-3 flex flex-wrap items-center justify-between gap-2">
       <Reactions doctype="GP Poll" :name="poll.name" :read-only-mode="readOnlyMode" />
+      <Button
+        v-if="!isStopped && isAnonymousVisitor()"
+        size="sm"
+        label="Log in to vote"
+        @click="goToLogin"
+      />
     </div>
-    <Dialog title="Poll results" v-model:open="showDialog">
-      <h2 class="text-lg-medium text-ink-gray-8">{{ _poll.title }}</h2>
-      <div v-if="!pollResults" class="text-base text-ink-gray-6 mt-2">No votes yet</div>
-      <div class="mt-6 space-y-6">
-        <div v-for="option in pollResults" :key="option.title">
-          <div class="flex items-center mb-2">
-            <h3 class="text-base-medium text-ink-gray-8">{{ option.title }}</h3>
-            <div class="mx-2 flex-1 border-b border-outline-gray-2"></div>
-            <div class="text-base text-ink-gray-5">
-              {{ option.votes }} {{ option.votes === 1 ? 'vote' : 'votes' }}
+    <PollEndDialog
+      v-model="showEndTime"
+      :initial="_poll.stopped_at"
+      :loading="pollResource.scheduleEnd.loading || pollResource.unscheduleEnd.loading"
+      :submit-error="endTimeError"
+      @schedule="setEndTime"
+      @clear="setEndTime(null)"
+    />
+    <!-- A long voter list needs its own scroll area on a phone, which the bottom sheet has. -->
+    <component :is="isMobile ? BottomSheet : Dialog" title="Poll results" v-model:open="showDialog">
+      <div :class="{ 'px-4 pb-6': isMobile }">
+        <h2 class="text-lg-medium text-ink-gray-8">{{ _poll.title }}</h2>
+        <div v-if="!pollResults" class="text-base text-ink-gray-6 mt-2">No votes yet</div>
+        <div class="mt-6 space-y-6">
+          <div v-for="option in pollResults" :key="option.title">
+            <div class="flex items-center mb-2">
+              <h3 class="text-base-medium text-ink-gray-8">{{ option.title }}</h3>
+              <div class="mx-2 flex-1 border-b border-outline-gray-2"></div>
+              <div class="text-base text-ink-gray-5">
+                {{ option.votes }} {{ option.votes === 1 ? 'vote' : 'votes' }}
+              </div>
+              <div class="ms-1 text-base text-ink-gray-5">({{ option.percentage }}%)</div>
             </div>
-            <div class="ml-1 text-base text-ink-gray-5">({{ option.percentage }}%)</div>
-          </div>
-          <div class="space-y-2">
-            <div class="flex" v-for="voter in option.voters" :key="voter.name">
-              <UserProfileLink :user="voter.name">
-                <div class="flex items-center space-x-2">
-                  <UserAvatar size="sm" :user="voter.name" />
-                  <span class="text-base text-ink-gray-8">{{ voter.full_name }}</span>
-                </div>
-              </UserProfileLink>
+            <div class="space-y-2">
+              <div class="flex" v-for="voter in option.voters" :key="voter.name">
+                <UserProfileLink :user="voter.name">
+                  <div class="flex items-center space-x-2">
+                    <UserAvatar size="sm" :user="voter.name" />
+                    <span class="text-base text-ink-gray-8">{{ voter.full_name }}</span>
+                  </div>
+                </UserProfileLink>
+              </div>
             </div>
           </div>
         </div>
       </div>
-    </Dialog>
+    </component>
   </div>
 </template>
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { createReusableTemplate } from '@vueuse/core'
+import { createReusableTemplate, useTimestamp } from '@vueuse/core'
 import {
+  BottomSheet,
   Checkbox,
   Dropdown,
   Dialog,
@@ -208,13 +249,25 @@ import type { RadioValue } from 'frappe-ui'
 import UserAvatar from './UserAvatar.vue'
 import UserAvatarWithHover from './UserAvatarWithHover.vue'
 import UserProfileLink from './UserProfileLink.vue'
-import { copyToClipboard } from '@/utils'
+import {
+  copyToClipboard,
+  endTimeLabel,
+  errorText,
+  fullTimestamp,
+  postTimestamp,
+  timeAgo,
+} from '@/utils'
+import { confirmDelete } from '@/utils/confirmDelete'
+import PollEndDialog from './PollEndDialog.vue'
 import Reactions from './Reactions.vue'
+import { useIsMobile } from '@/utils/useIsMobile'
+import StickyRowFade from './StickyRowFade.vue'
 import { useUser, useSessionUser } from '@/data/users'
 import { canDeleteContent } from '@/utils/permissions'
 import type { GPPoll, GPPollOption } from '@/types/doctypes'
 import type { Space } from '@/data/spaces'
-import { subscribeToDoc, useSocket } from '@/socket'
+import { onDocEvent, subscribeToDoc, type DocRoomEvents } from '@/socket'
+import { isAnonymousVisitor, loginUrl } from '@/utils/publicAccess'
 
 interface Props {
   poll: GPPoll
@@ -230,6 +283,8 @@ interface PollMethods {
   submitVote(params: { option: string }): void
   retractVote(params: { option?: string }): void
   stopPoll(): void
+  scheduleEnd(params: { ends_at: string }): void
+  unscheduleEnd(): void
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -241,8 +296,17 @@ const props = withDefaults(defineProps<Props>(), {
 
 const [DefinePollActions, ReusePollActions] = createReusableTemplate()
 const showDialog = ref(false)
+const showEndTime = ref(false)
+const endTimeError = ref('')
+// Closes the card when its end time passes while it is on screen. It ticks only while
+// the poll has an end time still to come (see the watch below isStopped).
+const {
+  timestamp: clock,
+  pause: pauseClock,
+  resume: resumeClock,
+} = useTimestamp({ interval: 1000, controls: true, immediate: false })
+const isMobile = useIsMobile()
 const sessionUser = useSessionUser()
-const socket = useSocket()
 const selectedAnswers = reactive<Record<string, boolean>>({})
 // An anonymous vote records the voter but not their choice, so the server can never tell
 // us which option to tick. Remember it for this mount so the poll doesn't look untouched
@@ -257,28 +321,40 @@ const pollResource = useDoc<GPPoll, PollMethods>({
   methods: {
     submitVote: 'submit_vote',
     stopPoll: 'stop_poll',
+    scheduleEnd: 'schedule_end',
+    unscheduleEnd: 'unschedule_end',
     retractVote: 'retract_vote',
   },
 })
 
 const _poll = computed(() => pollResource.doc || props.poll)
 const owner = computed(() => useUser(_poll.value.owner))
-const participated = computed(() =>
-  _poll.value.votes.some((vote) => vote.user === sessionUser.name),
+const participated = computed(
+  () =>
+    !isAnonymousVisitor() &&
+    Boolean(_poll.value.votes?.length) &&
+    _poll.value.votes.some((vote) => vote.user === sessionUser.name),
 )
-const voteError = computed(
-  () => pollResource.submitVote.error?.message || pollResource.retractVote.error?.message || null,
-)
+const voteError = computed(() => {
+  const { submitVote, retractVote } = pollResource
+  if (submitVote.error) return errorText(submitVote.error, 'Could not save your vote.')
+  if (retractVote.error) return errorText(retractVote.error, 'Could not retract your vote.')
+  return undefined
+})
 // An anonymous poll records that you voted but not what you chose, so there is no answer
 // to replace or retract: that vote is final. Every other poll lets you change your mind.
 const voteIsFinal = computed(() => Boolean(_poll.value.anonymous) && participated.value)
 // Tallies stay hidden until the viewer has skin in the game, so early voters can't
 // be nudged by the running result. A stopped poll has nothing left to influence.
-const showResults = computed(() => participated.value || isStopped.value)
+const showResults = computed(
+  () => participated.value || isStopped.value || props.readOnlyMode || isAnonymousVisitor(),
+)
 // Deliberately not disabled while a vote is in flight: the tick updates optimistically,
 // so greying every option for the round trip just makes a click flicker. Overlapping
 // clicks are handled by queueing them instead (see queueVote).
-const isOptionDisabled = computed(() => isStopped.value || props.readOnlyMode || voteIsFinal.value)
+const isOptionDisabled = computed(
+  () => isStopped.value || props.readOnlyMode || voteIsFinal.value || isAnonymousVisitor(),
+)
 const isSingleChoice = computed(() => !_poll.value.multiple_answers)
 // The radiogroup reads the same map the checkboxes do, so an optimistic pick and the
 // snap-back after a rejected vote behave identically for both controls.
@@ -296,14 +372,27 @@ const optionGroupProps = computed(() =>
     : {},
 )
 const canDeletePoll = computed(() => canDeleteContent(_poll.value, props.space, sessionUser))
-const isStopped = computed(
-  () => Boolean(_poll.value.stopped_at) && dayjsLocal().isAfter(_poll.value.stopped_at),
+const isStopped = computed(() => {
+  const { stopped_at } = _poll.value
+  if (!stopped_at) return false
+  // The clock ticks once a second and is paused when no end time is pending, so a poll
+  // stopped just now would read as open until the next tick. Date.now() covers that gap.
+  return dayjsLocal(stopped_at).valueOf() <= Math.max(clock.value, Date.now())
+})
+watch(
+  () => Boolean(_poll.value.stopped_at) && !isStopped.value,
+  (endsLater) => (endsLater ? resumeClock() : pauseClock()),
+  { immediate: true },
 )
 const canStopPoll = computed(() => !isStopped.value && !props.readOnlyMode && canDeletePoll.value)
 const totalLabel = computed(() => {
   const total = _poll.value.total_votes || 0
   if (!_poll.value.multiple_answers) {
     return `${total} ${total === 1 ? 'vote' : 'votes'}`
+  }
+
+  if (isAnonymousVisitor()) {
+    return `${total} ${total === 1 ? 'answer' : 'answers'}`
   }
 
   const voters = new Set(_poll.value.votes.map((vote) => vote.user)).size
@@ -313,10 +402,12 @@ const totalLabel = computed(() => {
 })
 const stopTime = computed(() => {
   const timestamp = _poll.value.stopped_at
-  if (dayjsLocal().diff(timestamp, 'day') < 7) {
-    return `Ended ${dayjsLocal(timestamp).fromNow()}`
+  if (!timestamp) return ''
+  if (!isStopped.value) return `Ends ${endTimeLabel(timestamp)}`
+  if (dayjsLocal().diff(dayjsLocal(timestamp), 'day') < 7) {
+    return `Ended ${timeAgo(timestamp)}`
   }
-  if (dayjsLocal().diff(timestamp, 'year') < 1) {
+  if (dayjsLocal().diff(dayjsLocal(timestamp), 'year') < 1) {
     return `Ended at ${dayjsLocal(timestamp).format('D MMM, h:mm A')}`
   }
   return `Ended at ${dayjsLocal(timestamp).format('D MMM YYYY, h:mm A')}`
@@ -334,15 +425,16 @@ const pollResults = computed(() => {
 })
 const dropdownOptions = computed(() => [
   {
-    label: 'Show results',
-    icon: 'lucide-bar-chart-2',
-    condition: () => !props.embedded && !_poll.value.anonymous,
+    label: _poll.value.stopped_at ? 'Change end time…' : 'Set end time…',
+    icon: 'lucide-clock',
+    condition: () => canStopPoll.value,
     onClick: () => {
-      showDialog.value = true
+      endTimeError.value = ''
+      showEndTime.value = true
     },
   },
   {
-    label: 'Stop poll',
+    label: 'End poll…',
     icon: 'lucide-minus-circle',
     condition: () => props.embedded && canStopPoll.value,
     onClick: stopPoll,
@@ -355,11 +447,11 @@ const dropdownOptions = computed(() => [
       !_poll.value.anonymous &&
       !_poll.value.multiple_answers &&
       participated.value &&
-      (!_poll.value.stopped_at || dayjsLocal().isBefore(_poll.value.stopped_at)),
+      !isStopped.value,
     onClick: () => {
-      dialog.danger({
-        title: 'Retract vote',
-        message: 'Are you sure you want to retract your vote?',
+      dialog.confirm({
+        title: 'Retract your vote?',
+        message: 'Your vote will be removed. You can vote again while the poll is open.',
         confirmLabel: 'Retract vote',
         onConfirm: () => retractVote(),
       })
@@ -372,16 +464,15 @@ const dropdownOptions = computed(() => [
     onClick: copyLink,
   },
   {
-    label: 'Delete',
+    label: 'Delete…',
     icon: 'lucide-trash',
+    theme: 'red' as const,
     condition: () => !props.embedded && !props.readOnlyMode && canDeletePoll.value,
     onClick: () => {
-      dialog.danger({
-        title: 'Delete poll',
-        message: 'Are you sure you want to delete this poll?',
-        onConfirm: async () => {
-          await pollResource.delete.submit()
-        },
+      confirmDelete({
+        title: 'Delete this poll?',
+        message: "The poll and all its votes will be deleted. This can't be undone.",
+        onDelete: () => pollResource.delete.submit(),
       })
     },
   },
@@ -394,16 +485,17 @@ watch(
 )
 
 let unsubscribeFromPoll: (() => void) | null = null
+let stopPollUpdates: (() => void) | null = null
 onMounted(() => {
   unsubscribeFromPoll = subscribeToDoc('GP Poll', String(props.poll.name))
-  socket?.on('doc_update', handlePollUpdate)
+  stopPollUpdates = onDocEvent('doc_update', handlePollUpdate)
 })
 onUnmounted(() => {
-  socket?.off('doc_update', handlePollUpdate)
+  stopPollUpdates?.()
   unsubscribeFromPoll?.()
 })
 
-async function handlePollUpdate(data: { doctype?: string; name?: string | number }) {
+async function handlePollUpdate(data: DocRoomEvents['doc_update']) {
   if (data.doctype === 'GP Poll' && String(data.name) === String(props.poll.name)) {
     await reloadPoll()
   }
@@ -471,9 +563,9 @@ function queueVote(action: () => Promise<void>) {
 function confirmAnonymousVote(option: GPPollOption) {
   return new Promise<void>((resolve) => {
     dialog.confirm({
-      title: 'Anonymous poll',
-      message: `This poll is anonymous. Once you vote, you cannot retract your vote. You are voting for "${option.title}". Continue?`,
-      confirmLabel: `Vote for "${option.title}"`,
+      title: `Vote for "${option.title}"?`,
+      message: "This poll is anonymous, so your vote can't be changed or retracted.",
+      confirmLabel: 'Vote',
       onConfirm: async () => {
         anonymousChoice.value = option.title
         await castVote(option.title)
@@ -495,15 +587,28 @@ async function retractVote(option?: string) {
 }
 
 function stopPoll() {
-  dialog.danger({
-    title: 'Stop poll',
-    message: 'After the poll is stopped, no one will be able to vote on it. Continue?',
-    confirmLabel: 'Stop',
+  dialog.confirm({
+    title: 'End this poll?',
+    message: 'No one will be able to vote after it ends.',
+    confirmLabel: 'End poll',
     onConfirm: async () => {
       await pollResource.stopPoll.submit()
       await reloadPoll()
     },
   })
+}
+
+async function setEndTime(siteTime: string | null) {
+  endTimeError.value = ''
+  try {
+    if (siteTime) await pollResource.scheduleEnd.submit({ ends_at: siteTime })
+    else await pollResource.unscheduleEnd.submit()
+  } catch (error) {
+    endTimeError.value = errorText(error, 'Could not save the end time.')
+    return
+  }
+  showEndTime.value = false
+  await reloadPoll()
 }
 
 async function reloadPoll() {
@@ -535,6 +640,10 @@ function formatPercentage(percentage?: number) {
  *  option titles are free text. */
 function optionId(option: GPPollOption) {
   return `poll-${props.poll.name}-option-${option.idx}`
+}
+
+function goToLogin() {
+  window.location.href = loginUrl()
 }
 
 function copyLink() {

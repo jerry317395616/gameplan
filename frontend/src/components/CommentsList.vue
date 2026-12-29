@@ -36,7 +36,7 @@
         <Comment
           v-if="item.doctype == 'GP Comment'"
           :class="{
-            'pt-14 sm:pt-0': needsMobileCommentGap(timelineItems, i),
+            'pt-14 sm:pt-0': i > 0,
           }"
           :ref="($comment) => setItemRef($comment, item)"
           :comment="item"
@@ -55,12 +55,12 @@
         :class="!showCommentBox ? 'cursor-pointer' : ''"
         @click="openCommentBoxFromRow"
       >
-        <div class="mr-3 hidden h-8 items-center sm:flex">
+        <div class="me-3 hidden h-8 items-center sm:flex">
           <UserAvatar :user="$user().name" size="md" />
         </div>
         <div class="relative w-full" v-show="!showCommentBox">
           <button
-            class="flex w-full items-center rounded-5 border px-2 py-2 text-left text-base text-ink-gray-5 hover:border-outline-gray-3"
+            class="flex w-full items-center rounded-5 border px-2 py-2 text-start text-base text-ink-gray-5 hover:border-outline-gray-3"
             @click.stop="openCommentBox"
           >
             Add a comment
@@ -79,7 +79,7 @@
           </div>
           <div class="mb-4 flex items-center sm:hidden">
             <UserAvatar :user="$user().name" size="sm" />
-            <span class="ml-2 text-base-medium text-ink-gray-8">
+            <span class="ms-2 text-base-medium text-ink-gray-8">
               {{ $user().full_name }}
             </span>
           </div>
@@ -93,7 +93,7 @@
             :submitButtonProps="{
               variant: 'solid',
               onClick: submitComment,
-              loading: comments.insert.loading,
+              loading: isPosting,
               disabled: commentEmpty,
             }"
             :discardButtonProps="{
@@ -102,7 +102,15 @@
             :editable="showCommentBox && !isDraftLoading"
             placeholder="Add a comment"
           />
-          <ErrorMessage :message="comments.insert.error" />
+          <ErrorMessage
+            v-if="discardError || comments.insert.error"
+            :message="
+              errorText(
+                discardError || comments.insert.error,
+                'Could not save your reply. Try again.',
+              )
+            "
+          />
         </div>
       </div>
     </div>
@@ -111,18 +119,18 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { ErrorMessage, useList } from 'frappe-ui'
+import { ErrorMessage, useList, dialog } from 'frappe-ui'
 import CommentEditor from '@/components/editor/CommentEditor.vue'
 import Comment from './Comment.vue'
 import Activity from './Activity.vue'
 import UserAvatar from './UserAvatar.vue'
 import { shellScrollContainer } from 'frappe-ui'
-import { needsMobileCommentGap } from '@/utils/commentTimeline'
-import { dialog } from 'frappe-ui'
-import { subscribeToDoc, useSocket, type NewActivityEvent } from '@/socket'
+import { onDocEvent, subscribeToDoc } from '@/socket'
 import { GPActivity, GPComment } from '@/types/doctypes'
 import type { Space } from '@/data/spaces'
 import { useDraftSync } from '@/data/useDraftSync'
+import { refuseOffline } from '@/data/offline/requests'
+import { errorText } from '@/utils'
 
 interface Props {
   doctype: string
@@ -141,9 +149,9 @@ const props = withDefaults(defineProps<Props>(), {
 
 const router = useRouter()
 const route = useRoute()
-const socket = useSocket()
 
 const showCommentBox = ref(false)
+const discardError = ref<unknown>(null)
 
 // Auto-saved draft for the new-comment composer, keyed to this task. Survives reloads
 // and restores across tabs. One draft per (user, task).
@@ -157,6 +165,7 @@ const draft = useDraftSync({
   initialPayload: () => ({ content: '' }),
 })
 const draftData = draft.data
+const isPosting = draft.committing
 const isDraftLoading = draft.isLoading
 
 const newMessagesFrom = ref(props.newCommentsFrom)
@@ -182,14 +191,21 @@ const comments = useList<
   orderBy: 'creation asc',
   limit: 99999,
   onSuccess() {
+    // Reconnect and socket refreshes must preserve the reader's scroll position.
+    if (positionedFor === String(props.name)) return
     if (route.query.comment) {
-      let comment = comments.data?.find((c) => c.name === route.query.comment)
+      const comment = comments.data?.find((c) => c.name === route.query.comment)
+      if (!comment) return
       scrollToItem(comment)
-    } else if (!route.query.fromSearch && comments.data?.length > 0) {
+    } else {
+      if (route.query.fromSearch || !comments.data?.length) return
       scrollToEnd()
     }
+    positionedFor = String(props.name)
   },
 })
+
+let positionedFor: string | null = null
 
 interface Activity extends Pick<GPActivity, 'name' | 'user' | 'action' | 'creation'> {
   data: {
@@ -202,6 +218,7 @@ interface Activity extends Pick<GPActivity, 'name' | 'user' | 'action' | 'creati
 
 const activities = useList<Activity>({
   doctype: 'GP Activity',
+  cacheKey: ['Activities', props.doctype, props.name],
   fields: ['name', 'user', 'action', 'data', 'creation'],
   filters: {
     reference_doctype: props.doctype,
@@ -318,6 +335,7 @@ function openCommentBoxFromRow() {
 }
 
 function resetCommentState() {
+  discardError.value = null
   showCommentBox.value = false
   highlightedItem.value = null
 }
@@ -352,33 +370,43 @@ function scrollToEnd() {
 
 // Add these functions after the existing methods
 async function discardComment() {
+  discardError.value = null
   if (!editorObject.value?.isEmpty) {
     dialog.danger({
       title: 'Discard comment',
+      worksOffline: true,
       message: 'Are you sure you want to discard your comment?',
       confirmLabel: 'Discard comment',
       onConfirm: async () => {
-        await draft.clear()
-        resetCommentState()
+        if (await draft.clear()) resetCommentState()
       },
     })
   } else {
-    await draft.clear()
-    resetCommentState()
+    try {
+      if (await draft.clear()) resetCommentState()
+    } catch (error) {
+      discardError.value = error
+    }
   }
 }
 
 async function submitComment() {
-  if (commentEmpty.value || comments.insert.loading) return
+  if (commentEmpty.value || isPosting.value || refuseOffline()) return
+  discardError.value = null
 
-  const comment = await comments.insert.submit({
-    reference_doctype: props.doctype,
-    reference_name: props.name,
-    content: draftData.value?.content,
-  })
-  if (comments.insert.error || !comment?.name) return
+  const content = draftData.value?.content
+  const comment = await draft
+    .commit((draftField) =>
+      comments.insert.submit({
+        reference_doctype: props.doctype,
+        reference_name: props.name,
+        content,
+        ...draftField,
+      }),
+    )
+    .catch(() => null)
+  if (!comment?.name) return
 
-  await draft.commit()
   resetCommentState()
 }
 
@@ -415,7 +443,7 @@ watch(
 
 const unsubscribeFromDoc = subscribeToDoc(props.doctype, String(props.name))
 
-socket.on('new_activity', (data: NewActivityEvent) => {
+const stopActivityUpdates = onDocEvent('new_activity', (data) => {
   // See CommentsArea.vue: the payload stringifies the id, but an integer-autonamed
   // doctype passes a number here, so a strict compare never matches.
   if (data.reference_doctype === props.doctype && data.reference_name === String(props.name)) {
@@ -424,7 +452,7 @@ socket.on('new_activity', (data: NewActivityEvent) => {
 })
 
 onUnmounted(() => {
-  socket.off('new_activity')
+  stopActivityUpdates()
   unsubscribeFromDoc()
 })
 </script>

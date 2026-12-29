@@ -2,6 +2,7 @@
   <div>
     <div class="flex select-none gap-1.5 flex-wrap">
       <Motion
+        v-if="!readOnlyMode"
         as="button"
         aria-label="Add a reaction"
         @click="show = true"
@@ -20,18 +21,18 @@
               ? 'bg-surface-amber-2 text-amber-700 hover:bg-amber-200'
               : 'bg-surface-gray-2 text-ink-gray-6 hover:bg-surface-gray-3',
           ]"
-          @click="show = true"
+          @click="canOpenModal && (show = true)"
           :whileTap="{ scale: 0.96 }"
           :whileHover="{ scale: 1.03 }"
           :whilePress="{ scale: 1.1 }"
         >
-          <img v-if="isImageEmoji(emoji)" :src="emoji" alt="" class="mr-1 size-4 object-contain" />
+          <img v-if="isImageEmoji(emoji)" :src="emoji" alt="" class="me-1 size-4 object-contain" />
           <template v-else>{{ emoji }}&nbsp;</template>
           {{ reactions.count }}
         </Motion>
       </div>
     </div>
-    <BottomSheet title="Reactions" v-model:open="show">
+    <BottomSheet v-if="canOpenModal" title="Reactions" v-model:open="show">
       <div class="border-b px-4 pb-4">
         <div class="grid grid-cols-5 items-center justify-center gap-2">
           <Motion
@@ -72,7 +73,7 @@
             :exit="{ opacity: 0, y: 0 }"
             :transition="{ type: 'spring', stiffness: 320, damping: 26 }"
           >
-            <div class="mr-2 flex w-14 items-center justify-center gap-1 text-center">
+            <div class="me-2 flex w-14 items-center justify-center gap-1 text-center">
               <img v-if="isImageEmoji(emoji)" :src="emoji" alt="" class="size-6 object-contain" />
               <span v-else class="text-3xl font-[emoji]"> {{ emoji }}</span>
               <span class="text-p-lg text-ink-gray-4"> ({{ reactions.count }}) </span>
@@ -87,7 +88,7 @@
   </div>
 </template>
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { AnimatePresence, Motion } from 'motion-v'
 import ReactionFaceIcon from './ReactionFaceIcon.vue'
 import { BottomSheet } from 'frappe-ui'
@@ -98,11 +99,14 @@ const props = defineProps<{
   toggleReaction: (emoji: string) => void
   toolTipText: (reactions: ReactionCount) => string
   standardEmojis: string[]
+  readOnlyMode?: boolean
 }>()
+
+const canOpenModal = computed(() => !props.readOnlyMode)
 
 let show = ref(false)
 
-function hasUserReacted(emoji) {
+function hasUserReacted(emoji: string) {
   return props.reactionsCount[emoji]?.userReacted
 }
 </script>

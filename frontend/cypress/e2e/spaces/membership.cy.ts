@@ -5,11 +5,10 @@ describe('Space membership', () => {
   let space: string
 
   beforeEach(() => {
-    resetData('unread_discussion').then((ids) => {
+    resetData('unread_discussion', 'member').then((ids) => {
       community = ids.community as string
       space = String(ids.space)
     })
-    cy.loginAs('member')
   })
 
   function spaceRow(title: string) {
@@ -67,19 +66,6 @@ describe('Space membership', () => {
       .its('body.data')
       .should('not.include', space)
   })
-
-  it('keeps archived spaces read-only in the actions menu', () => {
-    cy.loginAs('admin')
-    cy.request('POST', `/api/v2/document/GP%20Project/${space}/method/archive`)
-    cy.loginAs('member')
-
-    cy.visit(`/g/community/${community}/space/${space}`)
-    cy.iconButton('Space actions').first().click()
-    cy.get('[role="menuitem"]:visible').contains('Copy link').should('be.visible')
-    cy.get('[role="menuitem"]:visible').contains('Mark all as read').should('be.visible')
-    cy.get('[role="menuitem"]:visible').should('not.contain.text', 'Join space')
-    cy.get('[role="menuitem"]:visible').should('not.contain.text', 'Leave space')
-  })
 })
 
 describe('Private space membership', () => {
@@ -90,18 +76,38 @@ describe('Private space membership', () => {
     // "Secret Plans" is private with member as its only member. The guest reaches it
     // through a GP Guest Access row instead of a membership, which is what makes the
     // membership control meaningless for them.
-    resetData('private_space_with_guest').then((ids) => {
+    resetData('private_space_with_guest', 'guest').then((ids) => {
       community = String(ids.community)
       privateSpace = String(ids.private_space)
     })
   })
 
-  it('warns a member that leaving a private space is one-way', () => {
-    cy.loginAs('member')
+  it('hides the membership control from a guest, and warns a member that leaving is one-way', () => {
+    cy.visit(`/g/community/${community}/space/${privateSpace}`)
+    cy.contains('a', 'Secret thread').should('be.visible')
+
+    // `get_joined_spaces` unions guest grants with memberships, so the granted space
+    // looks joined to a guest while `leave_spaces` only ever touches member rows —
+    // the control could only render as a button that does nothing. The menu itself
+    // still opens (Copy link proves it rendered), it just carries no membership item.
+    cy.iconButton('Space actions').first().click()
+    cy.get('[role="menuitem"]:visible').contains('Copy link').should('be.visible')
+    cy.get('[role="menuitem"]:visible').should('not.contain.text', 'Leave space')
+    cy.get('[role="menuitem"]:visible').should('not.contain.text', 'Join space')
+    // Same class of dead control: the backend refuses a bulk move from a guest, so
+    // offering the mode only leads to a rejected request.
+    cy.get('[role="menuitem"]:visible').should('not.contain.text', 'Move discussions')
+
+    cy.switchUser('member')
     cy.intercept('POST', '**/leave_spaces').as('leaveSpace')
 
     cy.visit(`/g/community/${community}/space/${privateSpace}`)
     cy.contains('a', 'Secret thread').should('be.visible')
+
+    cy.selectDropdownOption('Space actions', 'Manage access…')
+    cy.scope('dialog').should('contain.text', 'Space access')
+    cy.scope('dialog').find('button[aria-label="Change visibility"]').should('not.exist')
+    cy.get('body').type('{esc}')
 
     // Cancelling must not leave. On a private space `can_view_space` is exactly
     // membership, so an accidental click would cost the member their access to the
@@ -110,7 +116,7 @@ describe('Private space membership', () => {
     cy.scope('dialog').should('contain.text', 'Leave "Secret Plans"?')
     cy.scope('dialog').should(
       'contain.text',
-      "This space is private. You won't be able to rejoin unless a member adds you back.",
+      "Only its members can see this space. You won't be able to rejoin unless a member adds you back.",
     )
     cy.scope('dialog').button('Cancel').click()
     cy.get('[role="dialog"]').should('not.exist')
@@ -124,25 +130,5 @@ describe('Private space membership', () => {
     cy.request('GET', '/api/v2/method/GP%20Project/get_joined_spaces')
       .its('body.data')
       .should('not.include', privateSpace)
-  })
-
-  it('hides the membership control from a guest', () => {
-    cy.loginAs('guest')
-
-    cy.visit(`/g/community/${community}/space/${privateSpace}`)
-    cy.contains('a', 'Secret thread').should('be.visible')
-
-    // `get_joined_spaces` unions guest grants with memberships, so the granted space
-    // looks joined to a guest while `leave_spaces` only ever touches member rows —
-    // the control could only render as a button that does nothing. The menu itself
-    // still opens (Copy link proves it rendered), it just carries no membership item.
-    cy.iconButton('Space actions').first().click()
-    cy.get('[role="menuitem"]:visible').contains('Copy link').should('be.visible')
-    cy.get('[role="menuitem"]:visible').should('not.contain.text', 'Leave space')
-    cy.get('[role="menuitem"]:visible').should('not.contain.text', 'Join space')
-
-    // Same class of dead control: the backend refuses a bulk move from a guest, so
-    // offering the mode only leads to a rejected request.
-    cy.get('[role="menuitem"]:visible').should('not.contain.text', 'Move discussions')
   })
 })

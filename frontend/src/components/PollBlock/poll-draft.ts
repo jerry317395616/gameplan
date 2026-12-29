@@ -9,15 +9,20 @@ export interface PollDraft {
   options: Array<{ title: string }>
   anonymous: boolean
   multiple_answers: boolean
+  /** When voting ends, in site time, or null for no end time. */
+  stopped_at: string | null
 }
 
 export interface ThreadPolls {
   polls: ReturnType<typeof useList<GPPoll>>
+  embeddedPolls?: ReturnType<typeof useList<GPPoll>>
   space: () => Space | null | undefined
   readOnlyMode: () => boolean
 }
 
 export const threadPollsKey: InjectionKey<ThreadPolls> = Symbol('threadPolls')
+
+export { POLL_FIELDS } from '@/data/discussionTimeline'
 
 export function emptyPollDraft(): PollDraft {
   return {
@@ -25,6 +30,7 @@ export function emptyPollDraft(): PollDraft {
     options: [{ title: '' }, { title: '' }],
     anonymous: false,
     multiple_answers: false,
+    stopped_at: null,
   }
 }
 
@@ -41,6 +47,10 @@ export function hasPollBlock(editor: Editor) {
     return !found
   })
   return found
+}
+
+export function contentHasPoll(html?: string | null) {
+  return Boolean(html?.includes('data-type="poll"'))
 }
 
 export function pollDraftInContent(html?: string | null): PollDraft | null {
@@ -71,5 +81,6 @@ export function parseDraft(value: string | null): PollDraft | null {
     typeof draft?.title === 'string' &&
     Array.isArray(draft.options) &&
     draft.options.every((option: { title?: unknown } | null) => typeof option?.title === 'string')
-  return valid ? (draft as PollDraft) : null
+  // Drafts saved before end times existed have no stopped_at.
+  return valid ? ({ ...draft, stopped_at: draft.stopped_at ?? null } as PollDraft) : null
 }

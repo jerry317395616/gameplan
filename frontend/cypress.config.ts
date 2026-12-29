@@ -12,6 +12,8 @@ interface RequestAsUserOptions {
 
 interface RealtimePreflightOptions {
   user?: string
+  /** The User ID `user` (an email) must resolve to. */
+  userId?: string
   password?: string
 }
 
@@ -22,6 +24,13 @@ interface RealtimePreflightResult {
 
 const REALTIME_AUTH_PORT = Number(process.env.GAMEPLAN_REALTIME_AUTH_PORT || 8000)
 const SOCKET_PORT = Number(process.env.GAMEPLAN_SOCKET_PORT || 9000)
+// The site the server must answer as. Defaults to the baseUrl's hostname; set it when the
+// hostname is not the site's name — CI serves gameplan.test on localhost for Web Locks.
+const EXPECTED_SITE = process.env.GAMEPLAN_SITE
+
+function siteFor(url: URL) {
+  return EXPECTED_SITE || url.hostname
+}
 
 function originAtPort(baseUrl: string, port: number) {
   const url = new URL(baseUrl)
@@ -120,11 +129,11 @@ async function assertDemoSite(
   }
 }
 
-/** Origins already proven to answer as the site their hostname names. */
+/** Origins already proven to answer as the expected site. */
 let verifiedOrigin: string | null = null
 
 /**
- * Prove the configured `baseUrl` reaches the site its hostname names, before any spec
+ * Prove the configured `baseUrl` reaches the expected site, before any spec
  * seeds anything.
  *
  * `gameplan.ui_test_helpers.reset` deletes every Gameplan row and every framework `User`
@@ -141,7 +150,7 @@ async function assertConfiguredSite(baseUrl: string | null) {
   if (verifiedOrigin === configuredUrl.origin) return null
 
   const webPort = Number(configuredUrl.port || (configuredUrl.protocol === 'https:' ? 443 : 80))
-  await assertDemoSite(configuredUrl.origin, webPort, 'Cypress web server', configuredUrl.hostname)
+  await assertDemoSite(configuredUrl.origin, webPort, 'Cypress web server', siteFor(configuredUrl))
   verifiedOrigin = configuredUrl.origin
   // Cypress tasks may not resolve to `undefined`.
   return null
@@ -153,6 +162,7 @@ async function assertUserResolves(
   purpose: string,
   expectedSite: string,
   user: string,
+  userId: string,
   password: string,
 ) {
   const startCommand = serverStartCommand(expectedSite, port)
@@ -162,7 +172,7 @@ async function assertUserResolves(
       headers: { Cookie: cookie },
     })
     const payload = (await response.json()) as { message?: string }
-    if (!response.ok || payload.message !== user) {
+    if (!response.ok || payload.message !== userId) {
       throw new Error(
         `resolved seeded persona ${user} as ${payload.message ?? 'unknown'} (${response.status})`,
       )
@@ -211,7 +221,7 @@ async function assertSocketServer(baseUrl: string) {
  */
 async function realtimePreflight(
   baseUrl: string | null,
-  { user, password = 'admin' }: RealtimePreflightOptions = {},
+  { user, userId, password = 'admin' }: RealtimePreflightOptions = {},
 ): Promise<RealtimePreflightResult> {
   if (!baseUrl) throw new Error('Cypress baseUrl is required for the realtime preflight')
   if (process.env.SKIP_REALTIME_E2E) {
@@ -234,27 +244,23 @@ async function realtimePreflight(
   }
 
   const configuredUrl = new URL(baseUrl)
-  const expectedSite = configuredUrl.hostname
+  const site = siteFor(configuredUrl)
   const webPort = Number(configuredUrl.port || (configuredUrl.protocol === 'https:' ? 443 : 80))
   const webServer = configuredUrl.origin
   const authServer = originAtPort(baseUrl, REALTIME_AUTH_PORT)
-  await assertDemoSite(webServer, webPort, 'Cypress web server', expectedSite)
-  await assertDemoSite(
-    authServer,
-    REALTIME_AUTH_PORT,
-    'Realtime authentication target',
-    expectedSite,
-  )
+  await assertDemoSite(webServer, webPort, 'Cypress web server', site)
+  await assertDemoSite(authServer, REALTIME_AUTH_PORT, 'Realtime authentication target', site)
   await assertSocketServer(baseUrl)
 
-  if (user) {
-    await assertUserResolves(webServer, webPort, 'Cypress web server', expectedSite, user, password)
+  if (user && userId) {
+    await assertUserResolves(webServer, webPort, 'Cypress web server', site, user, userId, password)
     await assertUserResolves(
       authServer,
       REALTIME_AUTH_PORT,
       'Realtime authentication target',
-      expectedSite,
+      site,
       user,
+      userId,
       password,
     )
   }
@@ -305,7 +311,8 @@ export default defineConfig({
     mochaFile: 'cypress/results/results-[hash].xml',
     toConsole: true,
   },
-  video: true,
+  // Failure screenshots stay on; a video of every spec costs more than it tells us.
+  video: false,
   e2e: {
     baseUrl: 'http://gameplan-demo.test:8002',
     supportFile: 'cypress/support/e2e.ts',
